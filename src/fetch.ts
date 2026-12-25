@@ -9,6 +9,8 @@ import type {
 
 const UA = "chromiumbuilds.org (+https://github.com/AmirAgassi/chromiumbuilds)";
 const TOKEN = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || "";
+/** A hung upstream must fail quickly, or its retries eat the whole run. */
+const TIMEOUT_MS = 30_000;
 const errors: { source: string; message: string }[] = [];
 
 function note(source: string, message: string) {
@@ -20,7 +22,7 @@ async function json<T>(url: string, headers: Record<string, string> = {}, tries 
   let last: unknown;
   for (let i = 0; i < tries; i++) {
     try {
-      const res = await fetch(url, { headers: { "User-Agent": UA, ...headers } });
+      const res = await fetch(url, { headers: { "User-Agent": UA, ...headers }, signal: AbortSignal.timeout(TIMEOUT_MS) });
       if (res.status === 403 || res.status === 429) {
         const reset = res.headers.get("x-ratelimit-reset");
         throw new Error(`rate limited (reset ${reset ?? "unknown"})`);
@@ -39,7 +41,7 @@ async function text(url: string, tries = 4): Promise<string> {
   let last: unknown;
   for (let i = 0; i < tries; i++) {
     try {
-      const res = await fetch(url, { headers: { "User-Agent": UA } });
+      const res = await fetch(url, { headers: { "User-Agent": UA }, signal: AbortSignal.timeout(TIMEOUT_MS) });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return (await res.text()).trim();
     } catch (e) {
@@ -361,22 +363,16 @@ const MILESTONE_HISTORY = 40;
 const MILESTONE_SPAN = 4000;
 /** How far back from LAST_CHANGE to look for the newest complete build. */
 const LATEST_SPAN = 1500;
-/**
- * The history the previous run published. A settled milestone's first build never changes, so its
- * row is reused instead of asking the bucket again, which is most of a run's requests.
- */
-const PREVIOUS_HISTORY = process.env.PREVIOUS_HISTORY ?? "https://chromiumbuilds.org/api/v1/snapshots.json";
 /** The newest milestones are always asked again: their first build may not exist yet. */
 const RECHECK_NEWEST = 2;
 
-async function previousHistory(): Promise<Map<string, SnapshotRelease>> {
+/**
+ * Older rows the previous run published. A settled milestone's first build never changes, so its row
+ * is reused instead of asking the bucket again, which is most of a run's requests.
+ */
+function previousHistory(prev: Manifest | undefined): Map<string, SnapshotRelease> {
   const out = new Map<string, SnapshotRelease>();
-  try {
-    const prev = await json<{ snapshots?: SnapshotTrack[] }>(PREVIOUS_HISTORY, {}, 1);
-    for (const t of prev.snapshots ?? []) for (const r of t.older ?? []) out.set(`${t.id}|${r.milestone}`, r);
-  } catch (e) {
-    console.log(`  no previous history to reuse (${(e as Error).message}), asking the bucket for everything`);
-  }
+  for (const t of prev?.snapshots ?? []) for (const r of t.older ?? []) out.set(`${t.id}|${r.milestone}`, r);
   return out;
 }
 
@@ -500,7 +496,7 @@ async function fetchMilestones(): Promise<Milestone[]> {
     .slice(0, MILESTONE_HISTORY);
 }
 
-async function fetchSnapshotHistory(): Promise<SnapshotTrack[]> {
+async function fetchSnapshotHistory(previous: Manifest | undefined): Promise<SnapshotTrack[]> {
   let milestones: Milestone[] = [];
   try {
     milestones = await fetchMilestones();
@@ -551,7 +547,7 @@ async function fetchSnapshotHistory(): Promise<SnapshotTrack[]> {
   // seven-digit revisions at the branch point come before any short legacy folder.
   const jobs = SNAPSHOT_SOURCES.flatMap((s) => milestones.map((m) => ({ s, m })));
   const rows = new Map<string, SnapshotRelease[]>();
-  const prev = await previousHistory();
+  const prev = previousHistory(previous);
   const recheck = new Set(milestones.slice(0, RECHECK_NEWEST).map((m) => m.milestone));
   let reused = 0;
   await mapLimit(jobs, 10, async ({ s, m }) => {
@@ -588,6 +584,7 @@ async function fetchSnapshotHistory(): Promise<SnapshotTrack[]> {
     const older = (rows.get(s.id) ?? [])
       .sort((a, b) => (b.milestone ?? 0) - (a.milestone ?? 0))
       .filter((r) => (r.milestone ?? 0) < (head.milestone ?? 0));
+    if (older.length === 0) return undefined; // the milestone list failed, so this is not a real history
     return {
       id: s.id,
       slug: s.slug,
@@ -727,52 +724,139 @@ function mergeById(builds: Build[]): Build[] {
 
 // ---------------------------------------------------------------- main
 
-async function main() {
-  console.log("fetching upstream version reference...");
-  const upstream = await fetchUpstream();
-  console.log(`  stable ${upstream.stable.version} / dev ${upstream.dev.version}`);
+/** What the live site was built from, so a source that fails now can keep its last good rows. */
+const PREVIOUS_MANIFEST = process.env.PREVIOUS_MANIFEST ?? "https://chromiumbuilds.org/api/v1/manifest.json";
 
-  // Sources that came back with nothing. Every source normally has something, so an empty one
-  // means an upstream hiccup, and deploying would wipe its section and its chrlauncher endpoints.
-  const empty: string[] = [];
+async function previousManifest(): Promise<Manifest | undefined> {
+  try {
+    const prev = await json<Manifest>(PREVIOUS_MANIFEST, {}, 2);
+    if (!prev.upstream || !Array.isArray(prev.builds) || !Array.isArray(prev.snapshots) || !Array.isArray(prev.distros))
+      throw new Error("unexpected shape");
+    return prev;
+  } catch (e) {
+    console.log(`  no previous manifest (${(e as Error).message}), nothing to reuse or fall back on`);
+    return undefined;
+  }
+}
+
+/** A source's builds from the previous run, with everything we control or derive brought up to date. */
+function carriedBuilds(prev: Manifest | undefined, src: GithubSource, upstream: Upstream): Build[] {
+  const from = `https://github.com/${src.repo}/releases/download/`;
+  const reference = src.channel === "dev" ? upstream.dev.milestone : upstream.stable.milestone;
+  return (prev?.builds ?? [])
+    .filter((b) => b.project === src.id && b.downloads.length > 0 && b.downloads.every((d) => d.url.startsWith(from)))
+    .map((b) => {
+      const ageDays = daysSince(b.releasedAt);
+      return {
+        ...b,
+        google: src.google,
+        proprietaryCodecs: src.proprietaryCodecs,
+        hevc: src.hevc,
+        widevine: src.widevine,
+        notes: src.notes ?? [],
+        ageDays,
+        freshness: freshness(b.milestone, reference, ageDays),
+      };
+    });
+}
+
+async function main() {
+  console.log("reading the previous manifest...");
+  const prev = await previousManifest();
+  const now = new Date().toISOString();
+
+  // One failing source must not hold back the rest, nor wipe its own section and chrlauncher endpoints.
+  // It keeps its previous rows, and `sources` records how old they are. The daily check fails once a
+  // source has been stuck for days. `missing` is a source with nothing to fall back on either.
+  const sources: Record<string, string> = {};
+  const missing: string[] = [];
+  const settle = <T>(key: string, fresh: T[], carried: () => T[]): T[] => {
+    if (fresh.length > 0) {
+      sources[key] = now;
+      return fresh;
+    }
+    const kept = carried();
+    if (kept.length === 0) {
+      missing.push(key);
+      return [];
+    }
+    sources[key] = prev?.sources?.[key] ?? prev?.generatedAt ?? now;
+    note(key, `no data, keeping the rows from ${sources[key]}`);
+    return kept;
+  };
+
+  console.log("fetching upstream version reference...");
+  const [upstream] = settle(
+    "upstream",
+    await fetchUpstream().then(
+      (u) => [u],
+      (e) => {
+        note("upstream", (e as Error).message);
+        return [];
+      },
+    ),
+    () => (prev ? [prev.upstream] : []),
+  );
+  if (!upstream) throw new Error("no upstream versions, and no previous manifest to take them from");
+  console.log(`  stable ${upstream.stable.version} / dev ${upstream.dev.version}`);
 
   console.log("fetching github release sources...");
   const ghBuilds = (
     await Promise.all(
       GITHUB_SOURCES.map(async (s) => {
-        const b = await fetchGithubSource(s, upstream);
+        const b = settle(s.id, await fetchGithubSource(s, upstream), () => carriedBuilds(prev, s, upstream));
         console.log(`  ${s.repo.padEnd(52)} ${b.length} build(s)`);
-        if (b.length === 0) empty.push(s.repo);
         return b;
       }),
     )
   ).flat();
 
   console.log("fetching official snapshots...");
-  const snapBuilds = await fetchSnapshots(upstream);
-  console.log(`  ${snapBuilds.length} snapshot target(s)`);
-  for (const s of SNAPSHOT_SOURCES) if (!snapBuilds.some((b) => b.id === s.id)) empty.push(`snapshot ${s.bucketPlatform}`);
-
+  const freshSnaps = await fetchSnapshots(upstream);
+  console.log(`  ${freshSnaps.length} snapshot target(s)`);
   console.log("fetching snapshot history...");
-  const snapshots = await fetchSnapshotHistory();
-  for (const t of snapshots) console.log(`  ${t.bucketPlatform.padEnd(12)} ${t.older.length + 1} revision(s), latest ${t.latest.version}`);
-  for (const s of SNAPSHOT_SOURCES) if (!snapshots.some((t) => t.id === s.id)) empty.push(`snapshot history ${s.bucketPlatform}`);
+  const freshTracks = await fetchSnapshotHistory(prev);
 
-  // The snapshot cards guessed the canary version; the history resolves the real one per revision.
-  for (const b of snapBuilds) {
-    const t = snapshots.find((x) => x.id === b.id);
-    if (!t) continue;
+  // A snapshot card and its history describe the same revision, so they are kept or replaced together.
+  const snapBuilds: Build[] = [];
+  const snapshots: SnapshotTrack[] = [];
+  for (const s of SNAPSHOT_SOURCES) {
+    const bucket = `https://storage.googleapis.com/chromium-browser-snapshots/${s.bucketPlatform}/`;
+    const pair = (bs: Build[], ts: SnapshotTrack[]): { build: Build; track: SnapshotTrack }[] => {
+      const build = bs.find((b) => b.id === s.id);
+      const track = ts.find((t) => t.id === s.id);
+      return build && track ? [{ build, track }] : [];
+    };
+    const [found] = settle(s.id, pair(freshSnaps, freshTracks), () =>
+      pair(prev?.builds ?? [], prev?.snapshots ?? []).filter(
+        ({ build, track }) =>
+          build.downloads.every((d) => d.url.startsWith(bucket)) &&
+          [track.latest, ...track.older].every((r) => r.url.startsWith(bucket)),
+      ),
+    );
+    if (!found) continue;
+    const { build: b, track: t } = found;
+    console.log(`  ${t.bucketPlatform.padEnd(12)} ${t.older.length + 1} revision(s), latest ${t.latest.version}`);
+    // The snapshot card guessed the canary version; the history resolves the real one per revision.
     b.version = t.latest.version;
     b.milestone = Number(t.latest.version.split(".")[0]);
     b.releasedAt = t.latest.builtAt;
     b.revision = t.latest.revision;
     for (const d of b.downloads) d.size ??= t.latest.size;
+    snapBuilds.push(b);
+    snapshots.push(t);
   }
 
   console.log("fetching distro packages...");
-  const distros = await fetchDistros();
+  const freshDistros = await fetchDistros();
+  const distros = REPOLOGY_PROJECTS.flatMap((p) =>
+    settle(
+      `repology/${p}`,
+      freshDistros.filter((d) => d.project === p),
+      () => (prev?.distros ?? []).filter((d) => d.project === p),
+    ),
+  );
   console.log(`  ${distros.length} package(s) across distributions`);
-  for (const p of REPOLOGY_PROJECTS) if (!distros.some((d) => d.project === p)) empty.push(`repology/${p}`);
 
   const builds = mergeById([...ghBuilds, ...snapBuilds]).sort(
     (a, b) =>
@@ -782,17 +866,18 @@ async function main() {
   );
 
   const manifest: Manifest = {
-    generatedAt: new Date().toISOString(),
+    generatedAt: now,
     upstream,
     builds,
     snapshots,
     distros,
     errors,
+    sources,
   };
 
-  // Failing here stops the deploy, so the live site keeps its last good data until the next run.
-  if (empty.length > 0) {
-    console.error(`\nrefusing to write data/manifest.json: no data from ${empty.join(", ")}`);
+  // Nothing fresh and nothing to fall back on: stop, so the live site stays as it is until the next run.
+  if (missing.length > 0) {
+    console.error(`\nrefusing to write data/manifest.json: no data from ${missing.join(", ")}`);
     process.exit(1);
   }
 

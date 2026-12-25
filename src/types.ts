@@ -98,4 +98,6 @@ export interface Manifest {
   snapshots: SnapshotTrack[];
   distros: DistroPackage[];
   errors: { source: string; message: string }[];
+  /** When each source last answered. An older time than generatedAt means its rows were carried over. */
+  sources?: Record<string, string>;
 }

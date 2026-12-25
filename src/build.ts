@@ -826,8 +826,9 @@ async function apiPages() {
   await write("/api/v1/builds.json", { generated_at: generatedAt, upstream, count: compact.length, builds: compact });
   await write("/api/v1/upstream.json", upstream);
   await write("/api/v1/distros.json", { generated_at: generatedAt, distros });
-  // Also what the next fetch reads back, so settled milestones are not asked for again.
   await write("/api/v1/snapshots.json", { generated_at: generatedAt, snapshots });
+  // Read back by the next fetch: settled snapshot rows are reused, and a source that fails keeps these rows.
+  await write("/api/v1/manifest.json", manifest);
   for (const p of ["windows", "macos", "linux", "android"] as Platform[]) {
     await write(`/api/v1/${p}.json`, {
       generated_at: generatedAt,

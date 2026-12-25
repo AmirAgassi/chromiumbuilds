@@ -62,6 +62,7 @@ const required = [
   "api/v1/builds.json",
   "api/v1/latest.json",
   "api/v1/upstream.json",
+  "api/v1/manifest.json",
 ];
 for (const r of required) {
   if (files.includes(`${OUT}/${r}`)) ok(r);
@@ -235,6 +236,15 @@ for (const f of clFiles) {
 if (failures === 0) ok("every chrlauncher endpoint parses and points at an extractable archive");
 
 if (!SKIP_NETWORK) {
+  // A failing source keeps its last good rows and deploys stay green, so this daily check is what notices.
+  console.log("\n== sources still answering ==");
+  const MAX_STALE_DAYS = 3;
+  const stuck = Object.entries(manifest.sources ?? {}).filter(
+    ([, at]) => Date.now() - Date.parse(at) > MAX_STALE_DAYS * 86_400_000,
+  );
+  if (stuck.length === 0) ok(`every source answered within ${MAX_STALE_DAYS} days`);
+  else for (const [source, at] of stuck) bad(source, `no data since ${at}, the site is showing old rows`);
+
   console.log("\n== download urls resolve (HEAD) ==");
   // One representative download per build, so a maintainer moving assets is caught.
   const targets = manifest.builds.map((b) => ({
