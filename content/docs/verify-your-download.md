@@ -11,9 +11,9 @@ download, a proxy, a mirror, or tampering.
 
 It takes about fifteen seconds and it is the only step in the whole process that proves anything.
 
-Every build listed on this site shows its SHA-256 under **Checksums** on the build card. Those values are read
-from the release host's own API, not computed here, so verifying against them does not require trusting this
-site.
+Open the files and checksums under a build on this site to see the SHA-256 for each download. Those values are
+read from the release host's own API, not computed here, so verifying against them does not require trusting this
+site. Google's official snapshots are the exception: no checksum is published for them.
 
 ## Windows
 

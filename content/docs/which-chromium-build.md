@@ -82,7 +82,7 @@ manager that handles it for you, or put a recurring reminder somewhere. See
 
 <!--faq
 Q: Which Chromium build is the safest to download?
-A: Any build whose checksum you verify against the maintainer's own release page. Every build listed on this site links directly to the maintainer's GitHub release and shows the SHA-256 published there, so you can confirm the file is exactly what they built.
+A: Any build whose checksum you verify against the maintainer's own release page. Every maintained build listed on this site links directly to the maintainer's GitHub release and shows the SHA-256 published there, so you can confirm the file is exactly what they built. Google's official snapshots come without a checksum.
 
 Q: What is the best Chromium build for privacy?
 A: ungoogled-chromium removes Google web service integration at the source level, which is the strictest option. If you also need paid streaming to work, Marmaduke's builds apply the same patches and ship Widevine.

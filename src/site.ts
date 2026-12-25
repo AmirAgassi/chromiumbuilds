@@ -42,6 +42,7 @@ export function relDate(iso: string): string {
   if (d <= 0) return "today";
   if (d === 1) return "yesterday";
   if (d < 30) return `${d} days ago`;
+  if (d < 60) return "a month ago";
   if (d < 365) return `${Math.floor(d / 30)} months ago`;
   const y = Math.floor(d / 365);
   return y === 1 ? "over a year ago" : `${y} years ago`;

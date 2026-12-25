@@ -9,15 +9,28 @@ import {
   ARCH_LABEL,
   ARCH_SHORT,
   PLATFORM_LABEL,
+  SIMD_PREFERENCE,
+  SWITCH_PLATFORMS,
   blurbFor,
-  buildList,
   buildSchema,
+  buildTable,
+  codecs,
+  drm,
+  fact,
   faqSchema,
+  fileLabel,
+  groupVariants,
   homepageFor,
+  machineLabel,
+  mainDownload,
+  signIn,
   stamp,
-  traitTags,
+  status,
+  statusWhy,
+  switcher,
+  taglineFor,
 } from "./render";
-import type { Arch, Build, Manifest, Platform, Simd, SnapshotRelease, SnapshotTrack } from "./types";
+import type { Arch, Build, Manifest, Platform, SnapshotRelease, SnapshotTrack } from "./types";
 
 const OUT = "dist";
 const manifest: Manifest = await Bun.file("data/manifest.json").json();
@@ -36,8 +49,6 @@ async function page(path: string, meta: Omit<PageMeta, "path">, body: string, se
 
 const byPlatform = (p: Platform) => builds.filter((b) => b.platform === p);
 const rank = (b: Build) => {
-  // The official build is what this site recommends, so it leads; a highlighted pick stranded
-  // at the bottom of its own list reads as a rendering fault.
   const channelWeight = b.channel === "snapshot" ? -1 : b.channel === "dev" ? 1 : 0;
   const freshWeight = { current: 0, behind: 1, outdated: 2, abandoned: 3 }[b.freshness];
   return channelWeight * 10 + freshWeight;
@@ -67,142 +78,204 @@ function maintained(platform: Platform, arch: Arch): Build | undefined {
   return [...cands].sort((a, b) => score(a) - score(b))[0];
 }
 
-/** Google's own build for this target, which is the one this site leads with. */
+/** Google's own build for this target. */
 const official = (platform: Platform, arch: Arch): Build | undefined =>
   builds.find((b) => b.channel === "snapshot" && b.platform === platform && b.arch.includes(arch));
 
 /**
- * The build we point a first-time visitor at. Chromium itself wherever Google builds it; a
- * maintainer's build only where they do not (linux arm64, android arm64).
+ * What a visitor is offered for one machine: the main button first, then the second option.
+ * Swap the two to lead with Google's own build instead; all the wording follows the build itself.
  */
-function recommended(platform: Platform, arch: Arch): Build | undefined {
-  return official(platform, arch) ?? maintained(platform, arch);
+function choices(platform: Platform, arch: Arch): Build[] {
+  return [maintained(platform, arch), official(platform, arch)].filter((b): b is Build => !!b);
+}
+
+/** Reading order for a list: the main pick, then live builds, then snapshots, then ones that fell behind. */
+function listed(list: Build[], pickId?: string): Build[] {
+  const weight = (b: Build) =>
+    b.id === pickId ? -1 : b.channel === "snapshot" ? 2 : { current: 0, behind: 1, outdated: 3, abandoned: 4 }[b.freshness];
+  return [...list].sort(
+    (a, b) => weight(a) - weight(b) || b.version.localeCompare(a.version, undefined, { numeric: true }),
+  );
 }
 
 const archesFor = (p: Platform): Arch[] => {
-  const order: Arch[] = ["x64", "arm64", "x86", "arm32", "universal"];
+  // The machine most visitors have comes first, because that is what shows when nothing is detected.
+  const order: Arch[] =
+    p === "macos" || p === "android" ? ["arm64", "x64", "arm32", "x86", "universal"] : ["x64", "arm64", "x86", "arm32", "universal"];
   const present = new Set(byPlatform(p).flatMap((b) => b.arch));
   return order.filter((a) => present.has(a));
 };
 
 // ============================================================ home
 
-const CHOOSER = [
+/** One line per need. A project missing from the data drops out, and an outdated one says so. */
+const NEEDS = [
   {
-    b: "You want Chrome, without Google's branding",
-    p: "Sign-in and sync work, video plays everywhere, and it tracks the Chrome stable release closely.",
-    href: "/builds/hibbiki/",
+    need: "Closest to Chrome",
+    text: "Browser sign-in, sync and video codecs all work. Follows the Chrome stable release. 64-bit Windows only.",
+    project: "hibbiki",
     cta: "Hibbiki Chromium",
   },
   {
-    b: "You want nothing talking to Google",
-    p: "Every Google web service dependency is stripped out at the source level. No sign-in, no background calls.",
-    href: "/builds/ungoogled-chromium/",
+    need: "Nothing sent to Google",
+    text: "Google's web services are removed from the source code. That also means no sign-in, and no paid streaming unless you add Widevine yourself.",
+    project: "ungoogled-chromium",
     cta: "ungoogled-chromium",
   },
   {
-    b: "You want privacy and working video",
-    p: "Ungoogled patches, but Widevine ships with it, so paid streaming has a chance to play.",
-    href: "/builds/marmaduke-windows/",
-    cta: "Marmaduke builds",
+    need: "Privacy, with streaming",
+    text: "The same Google removal, with the Widevine module kept in. Some paid services may still refuse to play.",
+    project: "marmaduke-windows",
+    cta: "Marmaduke ungoogled",
   },
   {
-    b: "You want it as fast as possible",
-    p: "Compiled for modern CPU instruction sets with aggressive optimisation. Check your CPU first.",
-    href: "/builds/thorium/",
+    need: "Speed",
+    text: "Compiled for newer processors, with versions for older ones. Covers Windows, macOS, Linux and Android.",
+    project: "thorium",
     cta: "Thorium",
   },
   {
-    b: "You are on Windows 7, XP or Vista",
-    p: "A modern engine backported to Windows versions nothing else supports any more.",
-    href: "/builds/supermium/",
+    need: "Windows 7, 8, Vista or XP",
+    text: "A recent Chromium engine carried back to versions of Windows that nothing else here supports.",
+    project: "supermium",
     cta: "Supermium",
-  },
-  {
-    b: "You want the build Google itself produces",
-    p: "The raw output of Google's build bots for a single commit. Untested, no auto-update, no video codecs.",
-    href: "/chromium/",
-    cta: "Official Chromium",
   },
 ];
 
-/** The hub renders the chooser too, minus the row that would point at the hub. */
-const CHOOSER_OTHERS = CHOOSER.filter((c) => c.href !== "/chromium/");
+function needsList(): string {
+  return `<ul class="needs">${NEEDS.map((n) => {
+    const b = builds.find((x) => x.project === n.project);
+    if (!b) return "";
+    return `<li><h3>${esc(n.need)}</h3><p>${esc(n.text)}</p>
+<p class="to"><a href="${url(`/builds/${n.project}/`)}">${esc(n.cta)}</a>${
+      b.freshness === "current" ? "" : `<small>${status(b)}, on version ${esc(b.version.split(".")[0])}</small>`
+    }</p></li>`;
+  }).join("")}</ul>`;
+}
 
-/**
- * Every candidate card is rendered server-side and hidden; this only unhides the matching one.
- * Nothing is built from strings at runtime, so there is no markup path for API data to reach.
- */
+const faqList = (faq: { q: string; a: string }[]) =>
+  `<div class="faq">${faq.map((f) => `<details><summary>${esc(f.q)}</summary><p>${esc(f.a)}</p></details>`).join("")}</div>`;
+
+/** Ticks the radio for the visitor's machine. Everything it can show is already on the page. */
 const DETECT_SCRIPT = `
 (function(){
-  var d=document.getElementById("detect");if(!d)return;
-  var ua=navigator.userAgent,p=navigator.platform||"",plat=null,arch=null;
-  if(/Android/i.test(ua)){plat="android";arch=/arm64|aarch64/i.test(ua)?"arm64":"arm32";}
-  else if(/iPhone|iPad|iPod/i.test(ua)){plat="ios";}
-  else if(/Win/i.test(p)||/Windows/i.test(ua)){plat="windows";arch=/ARM64/i.test(ua)?"arm64":(/WOW64|Win64|x64|x86_64/i.test(ua)?"x64":"x86");}
+  var ua=navigator.userAgent,p=navigator.platform||"",plat=null,arch=null,touched=false;
+  function on(id){var e=document.getElementById(id);if(e)e.checked=true;}
+  function show(){if(plat&&!touched){on("os-"+plat);on("arch-"+plat+"-"+arch);}}
+  function reveal(id){var e=document.getElementById(id);if(e)e.hidden=false;}
+  function unfold(){var e=location.hash&&document.getElementById(location.hash.slice(1));e=e&&e.closest(".row");e=e&&e.querySelector("details");if(e)e.open=true;}
+  addEventListener("hashchange",unfold);unfold();
+  document.addEventListener("change",function(){touched=true;});
+  if(/iPhone|iPad|iPod/.test(ua)||(/^Mac/.test(p)&&navigator.maxTouchPoints>1)){reveal("on-ios");return;}
+  if(/Android/i.test(ua)){plat="android";arch=/armv7|armeabi/i.test(ua)?"arm32":"arm64";}
+  else if(/Win/i.test(p)||/Windows/i.test(ua)){plat="windows";arch=/ARM64/i.test(ua)?"arm64":/WOW64|Win64|x64|x86_64/i.test(ua)?"x64":"x86";
+    if(/Windows NT [56]\\./.test(ua))reveal("on-old-windows");}
   else if(/Mac/i.test(p)||/Mac OS X/i.test(ua)){plat="macos";arch="x64";
-    try{var c=document.createElement("canvas"),g=c.getContext("webgl"),r=g&&g.getExtension("WEBGL_debug_renderer_info");
+    try{var g=document.createElement("canvas").getContext("webgl"),r=g&&g.getExtension("WEBGL_debug_renderer_info");
       if(r&&/Apple/.test(g.getParameter(r.UNMASKED_RENDERER_WEBGL)))arch="arm64";}catch(e){}}
-  else if(/Linux|X11/i.test(p)||/Linux/i.test(ua)){plat="linux";arch=/aarch64|arm64/i.test(ua)?"arm64":"x64";}
-  if(navigator.userAgentData&&navigator.userAgentData.getHighEntropyValues){
-    navigator.userAgentData.getHighEntropyValues(["architecture","bitness"]).then(function(v){
-      if(v.architecture==="arm")arch=v.bitness==="64"?"arm64":"arm32";
-      else if(v.architecture==="x86")arch=v.bitness==="64"?"x64":"x86";
-      show(plat,arch);}).catch(function(){show(plat,arch);});
-  } else show(plat,arch);
-  function show(plat,arch){
-    if(!plat)return;
-    if(plat==="ios"){reveal(document.getElementById("pick-ios"));return;}
-    var el=document.getElementById("pick-"+plat+"-"+arch)
-      ||document.getElementById("pick-"+plat+"-x64")
-      ||document.getElementById("pick-"+plat+"-arm32")
-      ||document.getElementById("pick-"+plat);
-    if(!el)return;
-    reveal(el);
-  }
-  function reveal(el){if(!el)return;el.hidden=false;d.hidden=false;}
+  else if(/Linux|X11/i.test(p)||/Linux/i.test(ua)){plat="linux";arch=/aarch64|arm64/i.test(ua+p)?"arm64":/i[3-6]86/.test(ua+p)&&!/x86_64/.test(ua+p)?"x86":"x64";}
+  show();
+  var d=navigator.userAgentData;
+  if(d&&d.getHighEntropyValues)d.getHighEntropyValues(["architecture","bitness"]).then(function(v){
+    if(v.architecture==="arm")arch=v.bitness==="32"?"arm32":"arm64";
+    else if(v.architecture==="x86")arch=v.bitness==="32"?"x86":"x64";
+    show();}).catch(function(){});
 })();`.trim();
 
-/** Server-rendered, hidden recommendation cards, one per platform and architecture. */
-function pickCards(): string {
-  const blocks: string[] = [];
-  for (const p of ["windows", "macos", "linux", "android"] as Platform[]) {
-    for (const a of archesFor(p)) {
-      const b = recommended(p, a);
-      if (!b) continue;
-      // Where the pick IS Chromium, the maintained build is the answer to what it cannot do.
-      const alt = b.channel === "snapshot" ? maintained(p, a) : undefined;
-      blocks.push(`<div hidden id="pick-${p}-${a}">
-<p class="blurb" style="margin-top:-.25rem">Detected ${PLATFORM_LABEL[p]} on ${esc(ARCH_LABEL[a])}.
-${
-  alt
-    ? `This is Chromium itself, as Google builds it. For one that plays streaming video and updates itself,
-<a href="${url(`/builds/${alt.project}/`)}">try ${esc(alt.projectName)}</a>, or`
-    : ""
+/** For the two visitors the main button cannot help. Shown by the script, reachable without it. */
+const DETECT_NOTES = `<div class="note" id="on-ios" hidden><p><b>There is no Chromium for iPhone or iPad.</b> Apple requires browsers on iOS to use its
+own engine. <a href="${url("/docs/chromium-on-ios/")}">Why, and what you can do instead</a>.</p></div>
+<div class="note" id="on-old-windows" hidden><p><b>This looks like an older version of Windows.</b> The main downloads here need Windows 10 or newer.
+<a href="${url("/builds/supermium/")}">Supermium</a> is the one that runs on Windows XP, Vista, 7 and 8.
+<a href="${url("/docs/chromium-on-old-windows/")}">What to know first</a>.</p></div>`;
+
+const SNAPSHOT_SHORT =
+  "The newest code, built automatically by Google and tested by nobody. No video codecs, no streaming DRM and no sign-in.";
+
+function fileLine(b: Build): string {
+  const d = mainDownload(b);
+  return [fileLabel(b, d), bytes(d.size)].filter(Boolean).map(esc).join(", ");
 }
-<a href="${url(`/${p}/`)}">see every ${PLATFORM_LABEL[p]} build</a>.</p>
-${buildList([b], { pickId: b.id, omitLimitations: true, extra: pickHistory(b) })}</div>`);
-    }
-  }
-  blocks.push(`<div hidden id="pick-ios"><div class="note"><p><b>You are on iOS.</b> Apple requires every iOS browser
-to use Apple's own WebKit engine, so a genuine Chromium build for iPhone or iPad does not exist.
-<a href="${url("/docs/chromium-on-ios/")}">Why that is, and what your options are</a>.</p></div></div>`);
-  return blocks.join("");
+
+/** What a build gives you, in a sentence built only from its own data. */
+function saying(b: Build): string {
+  if (b.channel === "snapshot") return SNAPSHOT_SHORT;
+  const has = [
+    b.proprietaryCodecs ? "video codecs" : "",
+    b.widevine ? "the Widevine streaming module" : "",
+    b.google === "sync" ? "browser sign-in" : "",
+  ].filter(Boolean);
+  const list = has.length > 1 ? `${has.slice(0, -1).join(", ")} and ${has.at(-1)}` : has[0];
+  const lacks = b.google === "sync" ? "" : b.google === "ungoogled" ? " Google services, including sign-in, are removed." : " Browser sign-in is not available.";
+  // "Current" is judged by major version, so this names the major and not the exact release.
+  const what = b.channel === "stable" && b.freshness === "current" ? `Chromium ${b.milestone}, the current stable version` : `Chromium ${b.milestone}`;
+  return `${what}${list ? `, with ${list}` : ""}.${lacks}`;
+}
+
+const needsAvx = (b: Build) => {
+  const simd = mainDownload(b).simd ?? b.simd;
+  return simd === "avx" || simd === "avx2" || simd === "avx512"
+    ? ` Needs a processor with ${simd === "avx512" ? "AVX-512" : simd.toUpperCase()}${simd === "avx2" ? ", so roughly 2013 or newer" : ""}. Older processors need one of the other files.`
+    : "";
+};
+
+function primaryChoice(b: Build): string {
+  const d = mainDownload(b);
+  const bad = b.freshness === "current" && b.channel !== "snapshot" ? "" : `${status(b)}. ${esc(b.channel === "snapshot" ? "" : statusWhy(b))} `;
+  return `<div class="first">
+<a class="btn xl" href="${esc(d.url)}" rel="noopener nofollow" download>Download Chromium for ${PLATFORM_LABEL[b.platform]}</a>
+<p class="file"><b>${esc(b.projectName)}</b> <span>${esc(b.version)}</span></p>
+<p class="file-meta quiet-p">${fileLine(b)}, released ${relDate(b.releasedAt)} by ${esc(b.maintainer)}.
+<a href="${url(`/${b.platform}/#${esc(b.id)}`)}">${d.sha256 ? "Checksum and other files" : "Other files"}</a></p>
+<p class="say">${bad}${esc(saying(b))}${needsAvx(b)}</p>
+</div>`;
+}
+
+function secondChoice(b: Build): string {
+  const d = mainDownload(b);
+  const track = snapshots.find((t) => t.id === b.id);
+  const snap = b.channel === "snapshot";
+  return `<div class="second">
+<h2>${snap ? "Or Google's own untested build" : `Or a maintained build: ${esc(b.projectName)}`}</h2>
+<p>${snap || b.freshness === "current" ? "" : `${status(b)}. ${esc(statusWhy(b))} `}${esc(saying(b))}${needsAvx(b)}</p>
+<a class="btn quiet" href="${esc(d.url)}" rel="noopener nofollow" download>Download ${snap ? "snapshot" : esc(b.projectName)} for ${PLATFORM_LABEL[b.platform]}</a>
+<p class="quiet-p">${esc(b.version)}, ${fileLine(b)}, ${snap ? "built" : "released"} ${relDate(b.releasedAt)}.${
+    track ? ` <a href="${url(`/chromium/${track.slug}/`)}">Older versions</a>` : ""
+  }</p>
+</div>`;
+}
+
+const STAY_CURRENT: Partial<Record<Platform, string>> = {
+  windows: `Chromium does not update itself. <a href="${url("/docs/updating-chromium/")}">How to keep it current</a>, or let <a href="${url("/docs/chrlauncher/")}">chrlauncher</a> fetch new versions for you.`,
+  macos: `Chromium does not update itself. <a href="${url("/docs/updating-chromium/")}">How to keep it current</a>. macOS blocks these apps the first time: <a href="${url("/docs/macos-unidentified-developer/")}">how to open one</a>.`,
+  linux: `Your distribution probably packages Chromium, and that copy updates with your system. <a href="${url("/linux/packages/")}">Find yours</a>. These downloads <a href="${url("/docs/updating-chromium/")}">do not update themselves</a>.`,
+  android: `These are installed by hand, not from the Play Store, so Android will ask you to allow it. They <a href="${url("/docs/updating-chromium/")}">do not update themselves</a>.`,
+};
+
+/** The download chooser. With one platform it only asks for the processor. */
+function picker(platforms: Platform[], opts: { compare?: boolean } = {}): string {
+  return switcher(
+    platforms.map((p) => ({
+      platform: p,
+      arches: archesFor(p).flatMap((arch) => {
+        const [first, second] = choices(p, arch);
+        return first
+          ? [{ arch, html: `<div class="choice">${primaryChoice(first)}${second ? secondChoice(second) : ""}</div>` }]
+          : [];
+      }),
+      foot: `<p class="foot">${STAY_CURRENT[p] ?? ""}${
+        opts.compare ? ` <br><a class="all" href="${url(`/${p}/`)}">Compare every ${PLATFORM_LABEL[p]} build</a>` : ""
+      }</p>`,
+    })),
+  );
 }
 
 async function home() {
-  const platformCards = (["windows", "macos", "linux", "android"] as Platform[])
-    .map((p) => {
-      const rec = recommended(p, archesFor(p)[0]);
-      const n = byPlatform(p).length;
-      return `<a href="${url(`/${p}/`)}">${PLATFORM_LABEL[p]}<small>${n} builds${rec ? ` · latest ${esc(rec.version)}` : ""}</small></a>`;
-    })
-    .join("");
-
   const faq = [
     {
       q: "Is Chromium safe to download?",
-      a: "Chromium itself is Google's open-source browser project and is safe. The risk is where you download a compiled build from. Every build listed on this site links directly to the maintainer's own release page on GitHub or Google's storage, and each download is published with a SHA-256 checksum you can verify before running it.",
+      a: "Chromium itself is Google's open-source browser project and is safe. The risk is where you download a compiled build from. Every download on this site points straight at the maintainer's own release page or Google's storage. Where the publisher provides a SHA-256 checksum it is shown here, so you can check the file before running it. Google's own snapshots do not come with one.",
     },
     {
       q: "What is the difference between Chromium and Chrome?",
@@ -210,72 +283,32 @@ async function home() {
     },
     {
       q: "Which Chromium build should I download?",
-      a: "If you want something that behaves like Chrome with working sign-in and video, use Hibbiki's build. If you want no contact with Google at all, use ungoogled-chromium. If you want privacy but still need streaming video to work, use Marmaduke's ungoogled builds. If you want maximum speed on a modern CPU, use Thorium.",
+      a: "If you want something that behaves like Chrome with working sign-in and video, use Hibbiki's build on 64-bit Windows. If you want no contact with Google at all, use ungoogled-chromium. If you want privacy but also need the Widevine module for streaming, look at Marmaduke's ungoogled builds, and check how recent they are first. If you want maximum speed on a modern CPU, use Thorium.",
     },
     {
       q: "Does Chromium update itself?",
-      a: "No. Almost every Chromium build has no auto-updater, so you have to download and install new versions yourself. That is the single biggest practical difference from Chrome and the reason an outdated Chromium is a real security risk.",
+      a: "No. None of the builds listed here update themselves, so you have to install new versions yourself or use a package manager that does it for you. That is the single biggest practical difference from Chrome and the reason an outdated Chromium is a real security risk.",
     },
   ];
 
   const body = `
-<div class="hero">
+<div class="hero home">
   <h1>Download Chromium</h1>
-  ${stamp(generatedAt, upstream.stable.version)}
+  <p class="lede">The open-source browser that Chrome is built on. Every download comes straight from the people who build it.</p>
 </div>
+${DETECT_NOTES}
+${picker(SWITCH_PLATFORMS, { compare: true })}
 
-<div id="detect" hidden><h2 style="margin-top:1.5rem">Recommended for your system</h2>${pickCards()}</div>
-
-<h2>Which build should I use?</h2>
-<p class="blurb">Chromium has no single official download for end users. Volunteers compile it, and they make different
-choices about Google integration, video codecs and CPU requirements. Pick the row that describes you.</p>
-<ul class="chooser">
-${CHOOSER.map(
-  (c) => `<li><b>${esc(c.b)}</b><p>${esc(c.p)}</p><a href="${url(c.href)}">${esc(c.cta)} &rarr;</a></li>`,
-).join("")}
-</ul>
-
-<h2>Browse by platform</h2>
-<ul class="grid-links">${platformCards}
-<a href="${url("/chromium/")}">Official Chromium<small>Google's own per-commit builds</small></a>
-<a href="${url("/bsd/")}">BSD<small>FreeBSD and OpenBSD ports</small></a>
-<a href="${url("/linux/packages/")}">Linux packages<small>${distros.length} distributions tracked</small></a>
-<a href="${url("/chromeos/")}">ChromeOS<small>Open-source builds</small></a>
-</ul>
-
-<h2>Newest releases</h2>
-<div class="tw"><table>
-<thead><tr><th>Build</th><th>Version</th><th>Platform</th><th>Released</th><th>Status</th></tr></thead>
-<tbody>
-${sorted(builds.filter((b) => b.channel !== "snapshot"))
-  .slice()
-  .sort((a, b) => new Date(b.releasedAt).getTime() - new Date(a.releasedAt).getTime())
-  .slice(0, 12)
-  .map(
-    (b) => `<tr>
-  <td><a href="${url(`/builds/${b.project}/`)}">${esc(b.projectName)}</a></td>
-  <td><code>${esc(b.version)}</code></td>
-  <td>${PLATFORM_LABEL[b.platform]} ${ARCH_SHORT[b.arch[0]]}</td>
-  <td>${shortDate(b.releasedAt)}</td>
-  <td>${
-    b.freshness === "current"
-      ? "Current"
-      : b.freshness === "behind"
-        ? "One behind"
-        : b.freshness === "abandoned"
-          ? "No longer updated"
-          : "Outdated"
-  }</td>
-</tr>`,
-  )
-  .join("")}
-</tbody></table></div>
-<p class="stamp"><a href="${url("/feed.xml")}">Subscribe to the release feed</a> to be told when any of these update.</p>
+<h2>Or pick by what you need</h2>
+${needsList()}
+<p class="key">Other systems: <a href="${url("/linux/packages/")}">Linux distribution packages</a>, <a href="${url("/bsd/")}">BSD</a>,
+<a href="${url("/chromeos/")}">ChromeOS</a>. Also: <a href="${url("/builds/")}">every build compared</a> and <a href="${url("/builds/#newest")}">the newest releases</a>.</p>
 
 <h2>Common questions</h2>
-${faq.map((f) => `<h3>${esc(f.q)}</h3><p class="blurb">${esc(f.a)}</p>`).join("")}
-<p><a href="${url("/docs/")}">Read all guides &rarr;</a></p>
-<script>var B=${JSON.stringify(SITE.base)};${DETECT_SCRIPT}</script>
+${faqList(faq)}
+<p class="stamp" style="margin-top:1.5rem">More in the <a href="${url("/docs/")}">guides</a>.</p>
+${stamp(generatedAt, upstream.stable.version)}
+<script>${DETECT_SCRIPT}</script>
 `;
 
   await page(
@@ -293,30 +326,30 @@ ${faq.map((f) => `<h3>${esc(f.q)}</h3><p class="blurb">${esc(f.a)}</p>`).join(""
 // ============================================================ platform pages
 
 const PLATFORM_INTRO: Record<string, string> = {
-  windows:
-    "Chromium for Windows comes from several independent maintainers, and they differ in ways that matter: whether browser sign-in works, whether ordinary web video plays, and which CPU generation is required. All of them are portable or installer packages you update by hand.",
-  macos:
-    "Chromium for macOS is distributed as a disk image or a plain application archive. None of these builds are notarised by Apple, so the first launch needs a right-click and Open rather than a double-click.",
-  linux:
-    "On Linux your distribution almost certainly packages Chromium already, and that copy updates with the rest of your system. The portable builds below are for cases where you want a newer version, an ungoogled build, or CPU-specific optimisation.",
-  android:
-    "Chromium for Android is distributed as an APK you sideload. There is no Play Store listing for these builds, so you have to allow installation from unknown sources.",
+  windows: "Several people build Chromium for Windows. They differ in whether sign-in works, whether all video plays, and which processor you need.",
+  macos: "Chromium for Mac comes as a disk image or a plain app. None of these builds are notarised by Apple, so the first launch takes an extra step.",
+  linux: "Your distribution's own package is the easy choice. The builds here are for a newer version, an ungoogled build, or one tuned for your processor.",
+  android: "Chromium for Android is a file you install yourself. There is no Play Store listing for these builds.",
 };
+
+/** Explains the only words in the list that carry colour, and what the plain ones mean. */
+const TABLE_KEY = `<p class="key"><b>Outdated</b> means two or more major versions behind, so known security fixes are missing.
+<b>Sign-in</b> is signing in to the browser itself to sync. <b>Open only</b> codecs means some web video will not play.
+<b>Widevine</b> is what paid streaming needs, though some services still refuse. <a href="${url("/docs/which-chromium-build/")}">How the builds differ</a>.</p>`;
 
 async function platformPage(p: Platform) {
   const list = sorted(byPlatform(p));
   const arches = archesFor(p);
-  const rec = recommended(p, arches[0]);
-  const recAlt = rec?.channel === "snapshot" ? maintained(p, arches[0]) : undefined;
 
   const sections = arches
     .map((a) => {
-      const forArch = sorted(list.filter((b) => b.arch.includes(a)));
+      const forArch = list.filter((b) => b.arch.includes(a));
       if (!forArch.length) return "";
-      const recArch = recommended(p, a);
+      const pickId = choices(p, a)[0]?.id;
+      const about = archNote(p, a);
       return `<h2 id="${a}">${PLATFORM_LABEL[p]} ${ARCH_LABEL[a]}</h2>
-${a === arches[0] ? "" : `<p class="blurb">${archNote(p, a)}</p>`}
-${buildList(forArch, { pickId: recArch?.id })}`;
+${about ? `<p class="quiet-p">${esc(about)}</p>` : ""}
+${buildTable(listed(forArch, pickId))}`;
     })
     .join("");
 
@@ -324,36 +357,26 @@ ${buildList(forArch, { pickId: recArch?.id })}`;
 <div class="hero">
   <h1>Chromium for ${PLATFORM_LABEL[p]}</h1>
   <p class="lede">${esc(PLATFORM_INTRO[p] ?? "")}</p>
-  ${stamp(generatedAt, upstream.stable.version)}
 </div>
-${
-  rec
-    ? `<div class="note"><p><b>Not sure?</b> ${
-        rec.channel === "snapshot"
-          ? `${esc(rec.projectName)} ${esc(rec.version)} is Chromium itself, straight from Google.
-<a href="#${esc(rec.id)}">Jump to it</a>${
-              recAlt
-                ? `, or take <a href="#${esc(recAlt.id)}">${esc(recAlt.projectName)}</a> if you need streaming video and an updater`
-                : ""
-            }.`
-          : `${esc(rec.projectName)} ${esc(rec.version)} is the safest default for most
-${PLATFORM_LABEL[p]} users. <a href="#${esc(rec.id)}">Jump to it</a>.`
-      } Read <a href="${url("/docs/which-chromium-build/")}">how the builds differ</a>.</p></div>`
-    : ""
-}
+${p === "windows" ? DETECT_NOTES : ""}
+${picker([p])}
 ${sections}
+${TABLE_KEY}
 ${
   p === "linux"
     ? `<h2>Install from your distribution instead</h2>
-<p class="blurb">A packaged Chromium updates automatically with your system, which is the single best reason to prefer it.
-See <a href="${url("/linux/packages/")}">Chromium versions across ${distros.length} distributions</a>.</p>`
+<p>A packaged Chromium updates with your system, which is the best reason to prefer it.
+See <a href="${url("/linux/packages/")}">Chromium versions across ${distros.length} distribution packages</a>.</p>`
     : ""
 }
 <h2>Keeping it updated</h2>
-<p class="blurb">None of these builds update themselves. Chromium ships security fixes roughly every two weeks, so
-a build more than a month old is genuinely worth replacing. See
-<a href="${url("/docs/updating-chromium/")}">how to update Chromium</a>, or
-<a href="${url("/feed.xml")}">subscribe to the release feed</a>.</p>
+<p>None of these builds update themselves. Chromium ships security fixes roughly every two weeks, so
+a build more than a month old is worth replacing. See
+<a href="${url("/docs/updating-chromium/")}">how to update Chromium</a>${
+    p === "windows" ? `, set up <a href="${url("/docs/chrlauncher/")}">chrlauncher</a> to fetch new versions` : ""
+  }, or <a href="${url("/feed.xml")}">subscribe to the release feed</a>.</p>
+${stamp(generatedAt, upstream.stable.version)}
+<script>${DETECT_SCRIPT}</script>
 `;
 
   await page(
@@ -378,7 +401,8 @@ function archNote(p: Platform, a: Arch): string {
   if (a === "x86" && p === "windows")
     return "32-bit builds. You only need these on genuinely old hardware; any Windows installation from the last decade should use the 64-bit build.";
   if (a === "x86") return "32-bit builds, for older hardware only.";
-  if (a === "arm32") return "For older 32-bit ARM devices.";
+  if (a === "arm32") return "For older 32-bit ARM devices. Google only publishes its Android snapshot in this form.";
+  if (a === "arm64" && p === "android") return "For nearly every phone and tablet sold in recent years.";
   if (a === "x64" && p === "macos") return "For Intel Macs. These also run on Apple silicon through Rosetta 2.";
   return "";
 }
@@ -391,12 +415,13 @@ async function archPage(p: Platform, a: Arch, slug: string, title: string, desc:
 <div class="hero">
   <h1>${esc(title)}</h1>
   <p class="lede">${esc(desc)}</p>
-  ${stamp(generatedAt, upstream.stable.version)}
 </div>
-<p class="blurb">${esc(archNote(p, a))}</p>
-${buildList(list, { pickId: recommended(p, a)?.id })}
+<p class="quiet-p" style="margin:1rem 0 2.5rem">${esc(archNote(p, a))}</p>
+${buildTable(listed(list, choices(p, a)[0]?.id), { pickId: choices(p, a)[0]?.id })}
+${TABLE_KEY}
+${stamp(generatedAt, upstream.stable.version)}
 <h2>Other ${PLATFORM_LABEL[p]} builds</h2>
-<p class="blurb">See <a href="${url(`/${p}/`)}">every Chromium build for ${PLATFORM_LABEL[p]}</a>, including other architectures.</p>`;
+<p>See <a href="${url(`/${p}/`)}">every Chromium build for ${PLATFORM_LABEL[p]}</a>, including other architectures.</p>`;
 
   await page(
     `/${p}/${slug}/`,
@@ -421,16 +446,6 @@ async function projectPages() {
     groups.set(b.project, g);
   }
 
-  const cards = [...groups.entries()]
-    .sort((a, b) => a[1][0].projectName.localeCompare(b[1][0].projectName))
-    .map(([id, list]) => {
-      const platforms = [...new Set(list.map((b) => PLATFORM_LABEL[b.platform]))].join(", ");
-      return `<a href="${url(`/builds/${id}/`)}">${esc(list[0].projectName)}<small>${esc(platforms)} · ${esc(
-        list[0].version,
-      )}</small></a>`;
-    })
-    .join("");
-
   await page(
     "/builds/",
     {
@@ -441,12 +456,14 @@ async function projectPages() {
     },
     `<div class="hero"><h1>Chromium builds and forks</h1>
 <p class="lede">Chromium has no official end-user download, so these are the people who compile it. Each one makes
-different choices about Google integration, codecs and optimisation.</p>${stamp(generatedAt, upstream.stable.version)}</div>
-<ul class="grid-links">${cards}</ul>
-<h2>How they differ</h2>
+different choices about Google integration, codecs and optimisation.</p></div>
 ${comparisonTable()}
-<p class="blurb">A fuller explanation of each column is in
-<a href="${url("/docs/which-chromium-build/")}">which Chromium build should I use</a>.</p>`,
+<p class="quiet-p">None of these update themselves. A fuller explanation of each column is in
+<a href="${url("/docs/which-chromium-build/")}">which Chromium build should I use</a>.</p>
+<h2 id="newest">Newest releases</h2>
+${newestReleases()}
+<p class="stamp"><a href="${url("/feed.xml")}">Subscribe to the release feed</a> to be told when any of these update.</p>
+${stamp(generatedAt, upstream.stable.version)}`,
     { changefreq: "weekly", priority: "0.8" },
   );
 
@@ -456,33 +473,46 @@ ${comparisonTable()}
     const home = homepageFor(first);
     const platforms = [...new Set(list.map((b) => b.platform))];
 
+    const hashed = list.some((b) => b.downloads.some((d) => d.sha256));
+    const tracks = snapshots.filter((t) => list.some((b) => b.id === t.id));
+
     const body = `
 <div class="hero">
   <h1>${esc(first.projectName)}</h1>
-  ${blurbFor(first) ? `<p class="lede">${esc(blurbFor(first))}</p>` : ""}
-  <p class="stamp">Maintained by ${esc(first.maintainer)} · latest ${esc(first.version)} · released ${relDate(
-    first.releasedAt,
-  )}</p>
+  <p class="lede">${esc(blurbFor(first) || (id === "chromium-snapshot" ? SNAPSHOT_SHORT : ""))}</p>
+  <p class="stamp">Maintained by ${esc(first.maintainer)}. Latest is ${esc(first.version)}, ${
+    first.channel === "snapshot" ? "built" : "released"
+  } ${relDate(first.releasedAt)}.${
+    first.freshness === "current" && first.channel !== "snapshot" ? "" : ` ${status(first)}. ${esc(statusWhy(first))}`
+  }</p>
 </div>
 ${
   first.notes.length
-    ? `<div class="note"><p><b>Worth knowing</b></p><ul class="notes">${first.notes
-        .map((n) => `<li>${esc(n)}</li>`)
-        .join("")}</ul></div>`
+    ? `<div class="note"><p><b>Worth knowing</b></p><ul>${first.notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul></div>`
     : ""
 }
 <h2>Downloads</h2>
-${buildList(sorted(list), { showPlatform: true })}
+${buildTable(byMachine(list), {
+  by: "platform",
+  extra: (b) => {
+    const t = tracks.find((x) => x.id === b.id);
+    return t ? ` <a href="${url(`/chromium/${t.slug}/`)}">Older versions</a>.` : "";
+  },
+})}
 <h2>Where this comes from</h2>
 <ul class="notes">
-  <li>Source repository: <a href="${esc(first.sourceUrl)}" rel="noopener">${esc(first.sourceUrl.replace("https://", ""))}</a></li>
+  <li>Source: <a href="${esc(first.sourceUrl)}" rel="noopener">${esc(first.sourceUrl.replace("https://", ""))}</a></li>
   ${home ? `<li>Project homepage: <a href="${esc(home)}" rel="noopener">${esc(home.replace("https://", ""))}</a></li>` : ""}
-  <li>Latest release: <a href="${esc(first.releaseUrl)}" rel="noopener">release notes and full asset list</a></li>
-  <li>Covers: ${platforms.map((p) => `<a href="${url(`/${p}/`)}">${PLATFORM_LABEL[p]}</a>`).join(", ")}</li>
+  <li>Latest release: <a href="${esc(first.releaseUrl)}" rel="noopener">release page and full file list</a></li>
+  <li>Compare with others for ${platforms.map((p) => `<a href="${url(`/${p}/`)}">${PLATFORM_LABEL[p]}</a>`).join(", ")}</li>
 </ul>
-<p class="blurb">Downloads on this page point straight at that repository. Nothing is re-hosted here, and the
-SHA-256 checksums shown come from the release itself so you can
-<a href="${url("/docs/verify-your-download/")}">verify what you downloaded</a>.</p>`;
+<p>Downloads on this page point straight at the publisher. Nothing is re-hosted here. ${
+      hashed
+        ? `The SHA-256 checksums shown come from the release itself, so you can
+<a href="${url("/docs/verify-your-download/")}">verify what you downloaded</a>.`
+        : "Google does not publish checksums for these files."
+    }</p>
+<p>It does not update itself. <a href="${url("/docs/updating-chromium/")}">How to keep it current</a>.</p>`;
 
     await page(
       `/builds/${id}/`,
@@ -502,22 +532,45 @@ SHA-256 checksums shown come from the release itself so you can
   }
 }
 
+/** A project's own downloads, by system in the order the rest of the site uses. */
+function byMachine(list: Build[]): Build[] {
+  const p = (b: Build) => SWITCH_PLATFORMS.indexOf(b.platform);
+  return [...list].sort((a, b) => p(a) - p(b) || archesFor(a.platform).indexOf(a.arch[0]) - archesFor(b.platform).indexOf(b.arch[0]));
+}
+
 function comparisonTable(): string {
-  const seen = new Map<string, Build>();
-  for (const b of builds) if (!seen.has(b.project)) seen.set(b.project, b);
-  return `<div class="tw"><table>
-<thead><tr><th>Build</th><th>Google sync</th><th>H.264 / AAC</th><th>Widevine DRM</th><th>Auto-update</th><th>Latest</th></tr></thead>
-<tbody>${[...seen.values()]
-    .sort((a, b) => a.projectName.localeCompare(b.projectName))
+  const projects = new Map<string, Build[]>();
+  for (const b of builds) projects.set(b.project, [...(projects.get(b.project) ?? []), b]);
+  return `<div class="tw" style="margin-top:2.5rem" tabindex="0" role="region" aria-label="Builds compared"><table>
+<thead><tr><th>Build</th><th>Status</th><th>Latest</th><th>Systems</th><th>Sign-in</th><th>Video codecs</th><th>Streaming DRM</th></tr></thead>
+<tbody>${[...projects.values()]
+    .map((list) => ({ b: list[0], on: SWITCH_PLATFORMS.filter((p) => list.some((x) => x.platform === p)) }))
+    .sort((x, y) => x.b.projectName.localeCompare(y.b.projectName))
     .map(
-      (b) => `<tr>
-  <td><a href="${url(`/builds/${b.project}/`)}">${esc(b.projectName)}</a></td>
-  <td>${b.google === "ungoogled" ? "Removed" : b.google === "sync" ? "Yes" : "No"}</td>
-  <td>${b.proprietaryCodecs ? (b.hevc ? "Yes, with H.265" : "Yes") : "No"}</td>
-  <td>${b.widevine ? "Yes" : "No"}</td>
-  <td>No</td>
-  <td><code>${esc(b.version)}</code></td>
+      ({ b, on }) => `<tr>
+  <td class="nw"><a href="${url(`/builds/${b.project}/`)}">${esc(b.projectName)}</a><br><span class="quiet-p">${esc(taglineFor(b))}</span></td>
+  <td>${status(b)}</td>
+  <td class="nw">${esc(b.version)}</td>
+  <td>${on.map((p) => PLATFORM_LABEL[p]).join(", ")}</td>
+  <td>${fact(signIn(b))}</td>
+  <td class="nw">${fact(codecs(b))}</td>
+  <td>${fact(drm(b))}</td>
 </tr>`,
+    )
+    .join("")}</tbody></table></div>`;
+}
+
+function newestReleases(): string {
+  const rows = groupVariants(builds.filter((b) => b.channel !== "snapshot"))
+    .map((g) => g[0])
+    .sort((a, b) => new Date(b.releasedAt).getTime() - new Date(a.releasedAt).getTime())
+    .slice(0, 12);
+  return `<div class="tw" tabindex="0" role="region" aria-label="Newest releases"><table>
+<thead><tr><th>Released</th><th>Build</th><th>Status</th><th>System</th><th>Version</th></tr></thead>
+<tbody>${rows
+    .map(
+      (b) => `<tr><td class="nw">${shortDate(b.releasedAt)}</td><td class="nw"><a href="${url(`/builds/${b.project}/`)}">${esc(b.projectName)}</a></td>
+<td>${status(b)}</td><td class="nw">${PLATFORM_LABEL[b.platform]} ${esc(machineLabel(b.platform, b.arch[0]))}</td><td>${esc(b.version)}</td></tr>`,
     )
     .join("")}</tbody></table></div>`;
 }
@@ -554,13 +607,13 @@ async function packagesPage() {
 repositories directly. A distribution well behind the current release is normal for a stable release line, but
 it does mean you are waiting on backported security fixes.</p></div>
 <h2>Chromium</h2>
-<div class="tw"><table><thead><tr><th>Distribution</th><th>Version</th><th>Install</th></tr></thead><tbody>${rows(
+<div class="tw" tabindex="0" role="region" aria-label="Table"><table><thead><tr><th>Distribution</th><th>Version</th><th>Install</th></tr></thead><tbody>${rows(
     "chromium",
   )}</tbody></table></div>
 <h2>ungoogled-chromium</h2>
-<p class="blurb">Fewer distributions package it, and it is more often community-maintained.
+<p>Fewer distributions package it, and it is more often community-maintained.
 See <a href="${url("/builds/ungoogled-chromium/")}">the portable builds</a> if yours is missing or old.</p>
-<div class="tw"><table><thead><tr><th>Distribution</th><th>Version</th><th>Install</th></tr></thead><tbody>${rows(
+<div class="tw" tabindex="0" role="region" aria-label="Table"><table><thead><tr><th>Distribution</th><th>Version</th><th>Install</th></tr></thead><tbody>${rows(
     "ungoogled-chromium",
   )}</tbody></table></div>`;
 
@@ -591,7 +644,7 @@ async function bsdPage() {
 <p class="lede">There are no prebuilt third-party Chromium binaries for the BSDs. Every BSD gets Chromium through its
 own ports tree or package system, which is the supported route and the one you should use.</p>
 ${stamp(generatedAt, upstream.stable.version)}</div>
-<div class="tw"><table><thead><tr><th>System</th><th>Package</th><th>Version</th><th>Install</th></tr></thead><tbody>
+<div class="tw" tabindex="0" role="region" aria-label="Table"><table><thead><tr><th>System</th><th>Package</th><th>Version</th><th>Install</th></tr></thead><tbody>
 ${
   bsd.length
     ? bsd
@@ -629,22 +682,22 @@ async function chromeosPage() {
     `<div class="hero"><h1>ChromeOS and ChromiumOS builds</h1>
 <p class="lede">ChromiumOS is the open-source operating system Google's ChromeOS is built from. Unlike the browser,
 there is no continuously published binary you can simply download, so these projects fill the gap.</p></div>
-<div class="note warn"><p>These are whole operating systems, not browsers. If you only want the browser, you want
+<div class="note"><p>These are whole operating systems, not browsers. If you only want the browser, you want
 <a href="${url("/linux/")}">Chromium for Linux</a> instead.</p></div>
 <h2>Projects worth knowing</h2>
-<ul class="grid-links">
-<a href="https://chromiumosbuilds.arnoldthebat.co.uk/" rel="noopener nofollow">ArnoldTheBat builds<small>Long-running special builds for generic PC hardware</small></a>
-<a href="https://github.com/Alex313031/ChromeOS-Linux" rel="noopener nofollow">Alex313031 ChromeOS-Linux<small>ChromiumOS images with extra hardware support</small></a>
-<a href="https://fydeos.io/" rel="noopener nofollow">FydeOS<small>A polished ChromiumOS derivative, partly commercial</small></a>
-<a href="https://github.com/sebanc/brunch" rel="noopener nofollow">Brunch<small>Runs official ChromeOS recovery images on ordinary PCs</small></a>
-<a href="https://www.google.com/chromebook/chromeos/flex/" rel="noopener nofollow">ChromeOS Flex<small>Google's own supported build for old PCs and Macs</small></a>
+<ul class="links">
+<li><a href="https://chromiumosbuilds.arnoldthebat.co.uk/" rel="noopener nofollow">ArnoldTheBat builds<small>Long-running special builds for generic PC hardware</small></a></li>
+<li><a href="https://github.com/Alex313031/ChromeOS-Linux" rel="noopener nofollow">Alex313031 ChromeOS-Linux<small>ChromiumOS images with extra hardware support</small></a></li>
+<li><a href="https://fydeos.io/" rel="noopener nofollow">FydeOS<small>A polished ChromiumOS derivative, partly commercial</small></a></li>
+<li><a href="https://github.com/sebanc/brunch" rel="noopener nofollow">Brunch<small>Runs official ChromeOS recovery images on ordinary PCs</small></a></li>
+<li><a href="https://www.google.com/chromebook/chromeos/flex/" rel="noopener nofollow">ChromeOS Flex<small>Google's own supported build for old PCs and Macs</small></a></li>
 </ul>
 <h2>Which one</h2>
-<p class="blurb">If you want something supported that simply works, use ChromeOS Flex, which is Google's own product
+<p>If you want something supported that simply works, use ChromeOS Flex, which is Google's own product
 and gets real updates. Choose Brunch if you specifically need the Play Store and Android app support, since it runs
 genuine ChromeOS images. The community ChromiumOS builds are the right pick when you want the fully open-source
 system and are comfortable troubleshooting hardware support yourself.</p>
-<p class="stamp">These projects publish on their own schedules rather than through an API, so this page links to each
+<p class="stamp" style="margin-top:2rem">These projects publish on their own schedules rather than through an API, so this page links to each
 project rather than tracking individual image versions.</p>`,
     { changefreq: "monthly", priority: "0.4" },
   );
@@ -702,7 +755,9 @@ function rewriteLinks(html: string): string {
   // Docs are authored with site-root links; add the deploy base path and mark external links.
   return html
     .replace(/href="\/(?!\/)/g, `href="${SITE.base}/`)
-    .replace(/<a href="(https?:\/\/[^"]+)"/g, '<a href="$1" rel="noopener"');
+    .replace(/<a href="(https?:\/\/[^"]+)"/g, '<a href="$1" rel="noopener"')
+    .replace(/<table>/g, '<div class="tw" tabindex="0" role="region" aria-label="Table"><table>')
+    .replace(/<\/table>/g, "</table></div>");
 }
 
 function headings(html: string): { id: string; text: string }[] {
@@ -735,8 +790,8 @@ async function docsPages(docs: Doc[]) {
 ${[...groups.entries()]
   .map(
     ([g, list]) =>
-      `<h2>${esc(g)}</h2><ul class="grid-links">${list
-        .map((d) => `<a href="${url(`/docs/${d.slug}/`)}">${esc(d.title)}<small>${esc(d.description.slice(0, 90))}</small></a>`)
+      `<h2>${esc(g)}</h2><ul class="links">${list
+        .map((d) => `<li><a href="${url(`/docs/${d.slug}/`)}">${esc(d.title)}<small>${esc(d.description)}</small></a></li>`)
         .join("")}</ul>`,
   )
   .join("")}`,
@@ -754,6 +809,7 @@ ${[...groups.entries()]
 <div class="prose">
 ${hs.length > 2 ? `<nav class="toc"><b>On this page</b><ul>${hs.map((h) => `<li><a href="#${h.id}">${esc(h.text)}</a></li>`).join("")}</ul></nav>` : ""}
 ${html}
+${d.faq?.length ? `<h2 id="common-questions">Common questions</h2>${faqList(d.faq)}` : ""}
 ${
   related.length
     ? `<h2 id="related">Related guides</h2><ul>${related
@@ -866,7 +922,7 @@ async function apiPages() {
 <p class="lede">Static JSON, no key, no rate limit, CORS-open. Regenerated on the same schedule as the site, so an
 updater script can poll it directly.</p>${stamp(generatedAt, upstream.stable.version)}</div>
 <h2>Endpoints</h2>
-<div class="tw"><table><thead><tr><th>Endpoint</th><th>Returns</th></tr></thead><tbody>
+<div class="tw" tabindex="0" role="region" aria-label="Table"><table><thead><tr><th>Endpoint</th><th>Returns</th></tr></thead><tbody>
 ${ep("/api/v1/builds.json", "Every tracked build with all downloads, checksums and metadata.")}
 ${ep("/api/v1/latest.json", "One flat row per build with the preferred download URL. The best endpoint for an updater.")}
 ${ep("/api/v1/upstream.json", "Current upstream Chromium stable, beta, dev and canary versions with revisions.")}
@@ -893,7 +949,7 @@ published in three months, or nothing published in a year).</li>
 <li>Download URLs point at the maintainer's release host. Nothing is proxied through this site.</li>
 </ul>
 <h2>Using it</h2>
-<p class="blurb">Please poll no more than hourly; the data only changes when a maintainer publishes. If you are
+<p>Please poll no more than hourly; the data only changes when a maintainer publishes. If you are
 replacing a dead update endpoint in an existing tool, <code>latest.json</code> is the closest shape.
 The generator is <a href="${SITE.repo}" rel="noopener">open source</a>, so you can also just run it yourself.</p>`,
     { changefreq: "weekly", priority: "0.6" },
@@ -930,9 +986,6 @@ const CHRLAUNCHER_TYPES: Record<string, { x64: string[]; x86: string[] }> = {
   stable: { x64: ["hibbiki-windows-x64"], x86: ["thorium-windows-x86"] },
   thorium: { x64: ["thorium-windows-x64"], x86: ["thorium-windows-x86"] },
 };
-
-/** AVX2 is what Thorium itself recommends; anything newer narrows which CPUs can run it. */
-const SIMD_PREFERENCE: (Simd | undefined)[] = [undefined, "avx2", "avx", "sse4", "sse3", "avx512"];
 
 async function chrlauncherEndpoints() {
   await mkdir(`${OUT}/api/chrlauncher`, { recursive: true });
@@ -1030,7 +1083,7 @@ involved, which is also why it cannot go down the way a single API endpoint can.
 <h2>Build types available</h2>
 <p>Set <code>ChromiumType</code> in the same file. The original woolyss names all still work and point at
 sensible current equivalents:</p>
-<div class="tw"><table><thead><tr><th>ChromiumType</th><th>Architecture</th><th>Now serves</th><th>Version</th></tr></thead>
+<div class="tw" tabindex="0" role="region" aria-label="Table"><table><thead><tr><th>ChromiumType</th><th>Architecture</th><th>Now serves</th><th>Version</th></tr></thead>
 <tbody>${rows.join("")}</tbody></table></div>
 <p>Each type has a preferred maintainer. If that maintainer falls two or more major versions behind the
 release channel it follows, the type serves the next build on its list until they catch up, because an auto-updater should not keep
@@ -1070,11 +1123,11 @@ async function versionCheckerPage() {
   var stableVer=${JSON.stringify(upstream.stable.version)};
   var box=document.createElement("div");
   if(!m){
-    box.className="note warn";
+    box.className="note";
     box.appendChild(el("p","This browser does not identify itself as Chrome or Chromium, so there is no version to compare."));
   } else {
     var mine=parseInt(m[1],10),gap=stable-mine;
-    box.className="note"+(gap<=0?"":gap===1?" warn":" warn");
+    box.className="note";
     var p1=el("p","");
     var b=document.createElement("b");b.textContent="You are running version "+m[0].split("/")[1]+".";
     p1.appendChild(b);
@@ -1122,7 +1175,7 @@ explanation, and <a href="${url("/docs/updating-chromium/")}">updating Chromium<
 command line the browser is running with, and your profile path. If you are not sure which build you have
 installed, that page is the place to look.</p>
 <h2>Current upstream versions</h2>
-<div class="tw"><table><thead><tr><th>Channel</th><th>Version</th><th>Revision</th></tr></thead><tbody>
+<div class="tw" tabindex="0" role="region" aria-label="Table"><table><thead><tr><th>Channel</th><th>Version</th><th>Revision</th></tr></thead><tbody>
 <tr><td>Stable</td><td><code>${esc(upstream.stable.version)}</code></td><td><code>${esc(upstream.stable.revision)}</code></td></tr>
 <tr><td>Beta</td><td><code>${esc(upstream.beta.version)}</code></td><td><code>${esc(upstream.beta.revision)}</code></td></tr>
 <tr><td>Dev</td><td><code>${esc(upstream.dev.version)}</code></td><td><code>${esc(upstream.dev.revision)}</code></td></tr>
@@ -1164,7 +1217,7 @@ was that one page. This site exists so that going away costs people less.</p>
 <p>Nothing here is hand-maintained. A scheduled job reads each maintainer's release feed directly, along with
 Google's own build and version services, and regenerates the whole site. That means the versions on this page were
 not typed by anyone, and cannot quietly go stale the way a hand-curated list does.</p>
-<p>Freshness badges are computed, not assigned. A build's milestone is compared against the current upstream
+<p>Freshness labels are computed, not assigned. A build's milestone is compared against the current upstream
 Chromium release on the channel it tracks, so "outdated" means measurably behind rather than somebody's
 opinion. A build six or more versions behind that has also gone quiet for three months is tucked away as no
 longer updated.</p>
@@ -1236,56 +1289,44 @@ function crrev(revision: string): string {
 function snapshotFacts(t: SnapshotTrack, r: SnapshotRelease): string {
   return `<dl class="facts">
 <dt>Version</dt><dd>${esc(r.version)}</dd>
-<dt>Built</dt><dd>${shortDate(r.builtAt)} <span class="ver">(${relDate(r.builtAt)})</span></dd>
+<dt>Built</dt><dd>${shortDate(r.builtAt)} (${relDate(r.builtAt)})</dd>
 <dt>Revision</dt><dd><a href="${crrev(r.revision)}" rel="nofollow noopener">${esc(r.revision)}</a></dd>
 <dt>Commit</dt><dd><a href="https://chromium.googlesource.com/chromium/src/+/${esc(r.commit)}" rel="nofollow noopener">${esc(r.commit.slice(0, 12))}</a></dd>
 <dt>Size</dt><dd>${bytes(r.size)}</dd>
 </dl>`;
 }
 
-function revisionRows(releases: SnapshotRelease[], scroll = false): string {
-  return `<div class="revs${scroll ? " scroll" : ""}"><ol>
+function revisionRows(releases: SnapshotRelease[]): string {
+  return `<div class="tw old" tabindex="0" role="region" aria-label="Older versions"><table>
+<thead><tr><th>Version</th><th>Built</th><th>Revision</th><th><span class="sr">Download</span></th></tr></thead><tbody>
 ${releases
   .map(
-    (r) => `<li><span class="mst">${esc(String(r.milestone ?? r.version.split(".")[0]))}</span>
-<span class="rv">${esc(r.version)}</span>
-<time datetime="${esc(r.builtAt)}">${shortDate(r.builtAt)}</time>
-<a href="${crrev(r.revision)}" rel="nofollow noopener">r${esc(r.revision)}</a>
-<a href="${esc(r.url)}" rel="nofollow noopener">Download</a></li>`,
+    (r) => `<tr><td>${esc(r.version)}</td><td class="nw"><time datetime="${esc(r.builtAt)}">${shortDate(r.builtAt)}</time></td>
+<td><a href="${crrev(r.revision)}" rel="nofollow noopener">${esc(r.revision)}</a></td>
+<td><a href="${esc(r.url)}" rel="nofollow noopener">Download<span class="sr"> Chromium ${esc(r.version)}</span></a></td></tr>`,
   )
   .join("")}
-</ol></div>`;
+</tbody></table></div>`;
 }
 
-function olderList(t: SnapshotTrack, opts: { scroll?: boolean; heading?: string } = {}): string {
-  if (!t.older.length) return "";
-  return `${opts.heading ?? "<h3>Older versions</h3>"}
-<p class="blurb">One build per major version, newest first. Every Chromium release from
-${esc(String(t.older.at(-1)?.milestone ?? ""))} onwards is here, so take an older one when the current
-version broke something you need working.</p>
-${revisionRows(t.older, opts.scroll)}`;
-}
+const olderIntro = (t: SnapshotTrack) =>
+  `One build per major version, newest first, back to Chromium ${esc(String(t.older.at(-1)?.milestone ?? ""))}. Useful when the current version broke something you need.`;
 
-/** The homepage pick folds its history away; someone who wants an older build opens it. */
-function pickHistory(build: Build): string {
-  const t = snapshots.find((x) => x.id === build.id);
-  if (!t?.older.length) return "";
-  return `<details class="more"><summary>Other versions (${t.older.length}, back to Chromium ${t.older.at(-1)?.milestone})</summary>
-${revisionRows(t.older, true)}</details>`;
-}
+/** Google's Android file is a zip with the APK inside, which the target's own text glosses over. */
+const requirementFor = (t: SnapshotTrack) =>
+  t.platform === "android" ? "Android 10 or newer. The download is a zip. The browser inside it is apks/ChromePublic.apk." : t.requirement;
 
-/** The download block for one target. Rendered hidden on the hub, open on the platform page. */
-function snapshotCard(t: SnapshotTrack, opts: { hidden?: boolean } = {}): string {
+/** The download block for one target. */
+function snapshotCard(t: SnapshotTrack, opts: { more?: boolean } = {}): string {
   const r = t.latest;
-  return `<div class="build pick"${opts.hidden ? ` hidden id="pick-${t.platform}-${t.arch}"` : ""}>
-<div class="build-head"><h3>${esc(t.title)}</h3><span class="ver">${esc(r.version)}</span></div>
-<p class="blurb">${esc(t.requirement)}</p>
-${snapshotFacts(t, r)}
-<div class="dl"><a class="btn big" href="${esc(r.url)}" rel="nofollow noopener">Download Chromium ${esc(r.version)}
-<small>${esc(t.file.endsWith(".zip") ? "zip" : "archive")}, ${bytes(r.size)}</small></a>
-<a class="btn sec" href="${url(`/chromium/${t.slug}/`)}">About this build</a></div>
-${opts.hidden ? olderList(t, { scroll: true, heading: "<h4>Older versions</h4>" }) : ""}
-</div>`;
+  return `<div class="choice"><div class="first">
+<a class="btn xl" href="${esc(r.url)}" rel="nofollow noopener" download>Download for ${esc(t.title)}</a>
+<p class="file"><b>Official Chromium snapshot</b> <span>${esc(r.version)}</span></p>
+<p class="quiet-p">${esc(t.file.endsWith(".zip") ? "Zip archive" : "Archive")}, ${bytes(r.size)}</p>
+<p class="say">${esc(requirementFor(t))}</p>
+</div>
+<div>${snapshotFacts(t, r)}
+${opts.more ? `<p class="quiet-p" style="margin-top:1rem"><a href="${url(`/chromium/${t.slug}/`)}">How to install it, and ${t.older.length} older versions</a></p>` : ""}</div></div>`;
 }
 
 async function chromiumHub(tracks: SnapshotTrack[]) {
@@ -1311,50 +1352,52 @@ async function chromiumHub(tracks: SnapshotTrack[]) {
   const body = `
 <div class="hero">
   <h1>Official Chromium builds</h1>
-  <p class="lede">The Chromium build Google's own bots produce, straight from Google's storage. One for every
-  commit, for every platform they build.</p>
-  ${stamp(generatedAt, upstream.stable.version)}
+  <p class="lede">The Chromium that Google's own bots build from every change, straight from Google's storage.
+  <span class="st warn">Untested</span>, with no video codecs, no streaming DRM and no sign-in.</p>
 </div>
-
-<div id="detect" hidden><h2>Your system</h2>
-${tracks.map((t) => snapshotCard(t, { hidden: true })).join("")}
-</div>
+${DETECT_NOTES}
+${switcher(
+  SWITCH_PLATFORMS.map((platform) => ({
+    platform,
+    arches: archesFor(platform).flatMap((arch) => {
+      const t = tracks.find((x) => x.platform === platform && x.arch === arch);
+      return t ? [{ arch, html: snapshotCard(t, { more: true }) }] : [];
+    }),
+  })).filter((x) => x.arches.length),
+)}
+<p class="foot">For everyday browsing, take <a href="${url("/")}">a maintained build</a> instead. They are made by
+volunteers from the same source, with the missing pieces added back.</p>
 
 <h2>Every platform</h2>
-<p class="blurb">Google builds each of these separately, so their revision numbers differ. Pick the one that
-matches the machine you are going to run it on.</p>
-<ul class="grid-links">
+<p>Google builds each of these separately, so their revision numbers differ.</p>
+<ul class="links">
 ${tracks
   .map(
-    (t) => `<a href="${url(`/chromium/${t.slug}/`)}">${esc(t.title)}<small>${esc(t.latest.version)} &middot; r${esc(t.latest.revision)} &middot; ${shortDate(t.latest.builtAt)}</small></a>`,
+    (t) => `<li><a href="${url(`/chromium/${t.slug}/`)}">${esc(t.title)}<small>${esc(t.latest.version)}, revision ${esc(t.latest.revision)}, ${shortDate(t.latest.builtAt)}</small></a></li>`,
   )
   .join("")}
 </ul>
 
 <h2>How this differs from Chrome</h2>
-<p class="blurb">Chrome is built from this same source, then has the pieces added that make it a product:
+<p>Chrome is built from this same source, then has the pieces added that make it a product:
 automatic updates, the licensed H.264 and AAC codecs, Widevine for streaming DRM, crash reporting and
 Google account integration. Strip those out and you have what is on this page.
 <a href="${url("/docs/chromium-vs-chrome/")}">The full comparison</a> goes through each one.</p>
 
 <h2>Keeping it up to date</h2>
-<p class="blurb">Nothing here updates itself, and a build a month old is a build with a month of published
-security fixes missing. Either check back and replace it by hand, or use a build that has an updater.
+<p>Nothing here updates itself, and a build a month old is a build with a month of published
+security fixes missing. Either check back and replace it by hand, or install a maintained build through a
+package manager that updates it for you.
 <a href="${url("/docs/updating-chromium/")}">How to update Chromium</a> covers both.</p>
 
 <h2>Other kinds of Chromium build</h2>
-<p class="blurb">Most people are better served by one of the maintained builds. They are compiled by
-volunteers from the same source, with the missing pieces added back.</p>
-<ul class="chooser">
-${CHOOSER_OTHERS.map(
-  (c) => `<li><b>${esc(c.b)}</b><p>${esc(c.p)}</p><a href="${url(c.href)}">${esc(c.cta)} &rarr;</a></li>`,
-).join("")}
-</ul>
+${needsList()}
 
 <h2>Common questions</h2>
-${faq.map((f) => `<h3>${esc(f.q)}</h3><p class="blurb">${esc(f.a)}</p>`).join("")}
-<p><a href="${url("/builds/chromium-snapshot/")}">More about the snapshot build &rarr;</a></p>
-<script>var B=${JSON.stringify(SITE.base)};${DETECT_SCRIPT}</script>
+${faqList(faq)}
+<p class="stamp" style="margin-top:1.5rem"><a href="${url("/builds/chromium-snapshot/")}">More about the snapshot build</a></p>
+${stamp(generatedAt, upstream.stable.version)}
+<script>${DETECT_SCRIPT}</script>
 `;
 
   await page(
@@ -1381,26 +1424,26 @@ async function chromiumPlatformPage(t: SnapshotTrack, tracks: SnapshotTrack[]) {
   published unmodified.</p>
 </div>
 
-<div class="note"><p><b>Untested developer build.</b> ${esc(SNAPSHOT_WARNING)}
+<div class="note"><p><b class="st warn">Untested developer build.</b> ${esc(SNAPSHOT_WARNING)}
 <a href="${url(`/${t.platform}/`)}">See the maintained ${PLATFORM_LABEL[t.platform]} builds</a> if you want one
-that plays video and updates itself.</p></div>
+that plays ordinary web video.</p></div>
 
 ${snapshotCard(t)}
 
 <h2>Installing it</h2>
-<p class="blurb">${esc(INSTALL_NOTE[t.platform])}</p>
+<p>${esc(INSTALL_NOTE[t.platform])}</p>
 
-${olderList(t, { heading: "<h2>Older versions</h2>" })}
+${t.older.length ? `<h2>Older versions</h2><p>${olderIntro(t)}</p>${revisionRows(t.older)}` : ""}
 
 <h2>Other platforms</h2>
-<ul class="grid-links">
+<ul class="links">
 ${others
   .map(
-    (o) => `<a href="${url(`/chromium/${o.slug}/`)}">${esc(o.title)}<small>${esc(o.latest.version)} &middot; ${shortDate(o.latest.builtAt)}</small></a>`,
+    (o) => `<li><a href="${url(`/chromium/${o.slug}/`)}">${esc(o.title)}<small>${esc(o.latest.version)}, ${shortDate(o.latest.builtAt)}</small></a></li>`,
   )
   .join("")}
 </ul>
-<p><a href="${url("/chromium/")}">&larr; All official Chromium builds</a></p>
+<p style="margin-top:2rem"><a href="${url("/chromium/")}">All official Chromium builds</a></p>
 `;
 
   await page(
@@ -1443,7 +1486,7 @@ const INSTALL_NOTE: Record<string, string> = {
   linux:
     "Unzip the archive and run the chrome binary inside it. If it refuses to start, you are usually missing a shared library your distribution ships separately, and the error names it. Your package manager's own chromium package is the easier option unless you specifically need this revision.",
   android:
-    "The download is an APK. Android blocks installing one from a browser until you allow it for that browser, which it prompts you to do the first time. This build does not go through the Play Store, so it never updates on its own.",
+    "The download is a zip. Extract it and open ChromePublic.apk from the apks folder. Android blocks installing an APK until you allow it for the app you open it from, which it prompts you to do the first time. This build does not go through the Play Store, so it never updates on its own.",
 };
 
 async function feeds() {
@@ -1549,12 +1592,12 @@ ${[...new Set(builds.map((b) => b.project))]
       },
       `<div class="hero"><h1>Page not found</h1>
 <p class="lede">That page does not exist. It may have been renamed when the site regenerated.</p></div>
-<ul class="grid-links">
-<a href="${url("/")}">Home<small>Start here</small></a>
-<a href="${url("/windows/")}">Windows<small>All Windows builds</small></a>
-<a href="${url("/macos/")}">macOS<small>All macOS builds</small></a>
-<a href="${url("/linux/")}">Linux<small>All Linux builds</small></a>
-<a href="${url("/docs/")}">Guides<small>How the builds differ</small></a>
+<ul class="links">
+<li><a href="${url("/")}">Home<small>Start here</small></a></li>
+<li><a href="${url("/windows/")}">Windows<small>All Windows builds</small></a></li>
+<li><a href="${url("/macos/")}">macOS<small>All macOS builds</small></a></li>
+<li><a href="${url("/linux/")}">Linux<small>All Linux builds</small></a></li>
+<li><a href="${url("/docs/")}">Guides<small>How the builds differ</small></a></li>
 </ul>`,
     ),
   );
