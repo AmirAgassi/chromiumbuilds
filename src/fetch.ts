@@ -263,8 +263,14 @@ async function fetchGithubSource(src: GithubSource, upstream: Upstream): Promise
   }
 
   if (!src.multiTag) {
-    const rel = usable.find((r) => !r.prerelease) ?? usable[0];
-    return buildsFromRelease(src, rel, upstream, null, undefined);
+    // Fall through to an older release when the newest cannot be read. Supermium once titled a release
+    // "150.7871.289", which has no valid version, and that alone emptied the source and froze the site.
+    for (const rel of [...usable.filter((r) => !r.prerelease), ...usable.filter((r) => r.prerelease)]) {
+      const builds = buildsFromRelease(src, rel, upstream, null, undefined);
+      if (builds.length > 0) return builds;
+      note(src.repo, `skipped ${rel.tag_name}: no readable version or no matching downloads`);
+    }
+    return [];
   }
 
   // Variants split across sibling tags (RobRich publishes one tag per SIMD level and OS).
