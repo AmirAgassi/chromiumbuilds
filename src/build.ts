@@ -1,6 +1,6 @@
 import { mkdir, rm, readdir } from "node:fs/promises";
 import { marked } from "marked";
-import { compareVersions } from "./fetch";
+import { CHRLAUNCHER_ARCHES, CHRLAUNCHER_TYPES, endpointBody, pickBuild } from "./chrlauncher";
 import { GITHUB_SOURCES, SNAPSHOT_META } from "./sources";
 import { layout } from "./layout";
 import type { PageMeta } from "./layout";
@@ -17,7 +17,7 @@ import {
   stamp,
   traitTags,
 } from "./render";
-import type { Arch, Build, Manifest, Platform, Simd, SnapshotRelease, SnapshotTrack } from "./types";
+import type { Arch, Build, Manifest, Platform, SnapshotRelease, SnapshotTrack } from "./types";
 
 const OUT = "dist";
 const manifest: Manifest = await Bun.file("data/manifest.json").json();
@@ -908,67 +908,21 @@ The generator is <a href="${SITE.repo}" rel="noopener">open source</a>, so you c
  *
  * The download must be an archive, not an installer: chrlauncher extracts it itself.
  */
-const CHRLAUNCHER_TYPES: Record<string, { x64: string[]; x86: string[] }> = {
-  "dev-official": { x64: ["snapshot-win-x64"], x86: ["snapshot-win-x86"] },
-  "stable-codecs-sync": { x64: ["hibbiki-windows-x64"], x86: ["thorium-windows-x86", "snapshot-win-x86"] },
-  "dev-nosync": { x64: ["robrich-windows-x64-avx2", "robrich-windows-x64-avx"], x86: ["snapshot-win-x86"] },
-  // Woolyss split RobRich by CPU level, and existing chrlauncher.ini files still name these. Each one
-  // only falls back to a lower instruction set, since a higher one will not start on that CPU.
-  "dev-avx-nosync": { x64: ["robrich-windows-x64-avx"], x86: ["snapshot-win-x86"] },
-  "dev-avx2-nosync": { x64: ["robrich-windows-x64-avx2", "robrich-windows-x64-avx"], x86: ["snapshot-win-x86"] },
-  "dev-avx512-nosync": {
-    x64: ["robrich-windows-x64-avx512", "robrich-windows-x64-avx2", "robrich-windows-x64-avx"],
-    x86: ["snapshot-win-x86"],
-  },
-  "dev-codecs-sync": { x64: ["hibbiki-windows-x64"], x86: ["thorium-windows-x86"] },
-  "dev-codecs-nosync": { x64: ["marmaduke-windows-x64", "thorium-windows-x64"], x86: ["thorium-windows-x86"] },
-  "ungoogled-chromium": {
-    x64: ["marmaduke-windows-x64", "ungoogled-chromium-windows-x64"],
-    x86: ["ungoogled-chromium-windows-x86"],
-  },
-  // Convenience aliases for people setting this up fresh.
-  stable: { x64: ["hibbiki-windows-x64"], x86: ["thorium-windows-x86"] },
-  thorium: { x64: ["thorium-windows-x64"], x86: ["thorium-windows-x86"] },
-};
-
-/** AVX2 is what Thorium itself recommends; anything newer narrows which CPUs can run it. */
-const SIMD_PREFERENCE: (Simd | undefined)[] = [undefined, "avx2", "avx", "sse4", "sse3", "avx512"];
-
 async function chrlauncherEndpoints() {
   await mkdir(`${OUT}/api/chrlauncher`, { recursive: true });
   const rows: string[] = [];
   const fallbacks: string[] = [];
 
   for (const [type, arches] of Object.entries(CHRLAUNCHER_TYPES)) {
-    for (const [archKey, bits] of [
-      ["x64", 64],
-      ["x86", 32],
-    ] as const) {
-      // chrlauncher unpacks the archive itself, so never hand it an installer. Where a build ships
-      // per-CPU archives, take the one that starts on the most machines rather than whichever the
-      // maintainer happened to upload first: an AVX-512 build fails to launch on most desktops.
-      const usable = arches[archKey].flatMap((id) => {
-        const b = builds.find((x) => x.id === id);
-        const archive = b?.downloads
-          .filter((d) => d.kind === "portable" || d.kind === "archive")
-          .sort((x, y) => SIMD_PREFERENCE.indexOf(x.simd) - SIMD_PREFERENCE.indexOf(y.simd))[0];
-        return b && archive ? [{ b, archive }] : [];
-      });
+    for (const [archKey, bits] of CHRLAUNCHER_ARCHES) {
       const file = `windows-${bits}-${type}.txt`;
-      if (usable.length === 0) {
+      const pick = pickBuild(builds, arches[archKey]);
+      if (!pick) {
         note(`chrlauncher ${file}`, "no suitable archive build");
         continue;
       }
-      // An auto-updater must not keep installing a build that has stopped receiving security
-      // fixes, so a stalled preferred maintainer falls through to the next candidate. The
-      // preference returns on its own once that maintainer catches up.
-      let pick = usable.find((c) => c.b.freshness === "current" || c.b.freshness === "behind");
-      if (!pick) {
-        pick = usable.reduce((a, c) => (compareVersions(c.b.version, a.b.version) > 0 ? c : a));
-        note(`chrlauncher ${file}`, `every candidate is outdated, serving the newest (${pick.b.version})`);
-      }
-      const { b: chosen, archive: dl } = pick;
-      const preferred = usable[0].b;
+      const { build: chosen, preferred } = pick;
+      if (pick.stale) note(`chrlauncher ${file}`, `every candidate is outdated, serving the newest (${chosen.version})`);
       if (chosen !== preferred) {
         fallbacks.push(
           `<li><code>${esc(type)}</code> ${bits}-bit: ${esc(preferred.projectName)} is on ${esc(preferred.version)}, so this
@@ -979,16 +933,7 @@ serves ${esc(chosen.projectName)} for now.${
           }</li>`,
         );
       }
-      const body =
-        [
-          `version=${chosen.version}`,
-          `download=${dl.url}`,
-          `timestamp=${Math.floor(new Date(chosen.releasedAt).getTime() / 1000)}`,
-          ...(chosen.revision ? [`revision=${chosen.revision}`] : []),
-          ...(dl.sha256 ? [`sha256=${dl.sha256}`] : []),
-          `size=${dl.size ?? 0}`,
-        ].join(";") + "\n";
-      await Bun.write(`${OUT}/api/chrlauncher/${file}`, body);
+      await Bun.write(`${OUT}/api/chrlauncher/${file}`, endpointBody(pick));
       rows.push(
         `<tr><td><code>${esc(type)}</code></td><td>${bits}-bit</td><td>${esc(chosen.projectName)}</td><td><code>${esc(
           chosen.version,

@@ -84,7 +84,7 @@ async function fetchUpstream(): Promise<Upstream> {
 const VERSION_RE = /(\d+\.\d+\.\d+\.\d+)/;
 const REVISION_RE = /[-_]r(\d{5,})/i;
 
-function parseVersion(...candidates: (string | undefined | null)[]): string | null {
+export function parseVersion(...candidates: (string | undefined | null)[]): string | null {
   for (const c of candidates) {
     const m = c?.match(VERSION_RE);
     if (m) return m[1];
@@ -100,7 +100,7 @@ function parseRevision(...candidates: (string | undefined | null)[]): string | u
   return undefined;
 }
 
-function simdFromTag(tag: string): Simd | undefined {
+export function simdFromTag(tag: string): Simd | undefined {
   const t = tag.toLowerCase();
   if (t.includes("avx512")) return "avx512";
   if (t.includes("avx2")) return "avx2";
@@ -139,7 +139,7 @@ const ABANDONED_QUIET_DAYS = 90;
  * `referenceMilestone` is the upstream channel the build tracks. A dev build is measured against dev,
  * since against stable a dev build stalled for weeks still looks level.
  */
-function freshness(milestone: number, referenceMilestone: number, ageDays: number): Freshness {
+export function freshness(milestone: number, referenceMilestone: number, ageDays: number): Freshness {
   const gap = referenceMilestone - milestone;
   if (ageDays > 365 || (gap >= ABANDONED_GAP && ageDays > ABANDONED_QUIET_DAYS)) return "abandoned";
   if (gap <= 0) return "current";
@@ -154,13 +154,13 @@ function shortSha(digest?: string | null): string | undefined {
 
 // ---------------------------------------------------------------- github
 
-interface GhAsset {
+export interface GhAsset {
   name: string;
   size: number;
   digest?: string | null;
   browser_download_url: string;
 }
-interface GhRelease {
+export interface GhRelease {
   tag_name: string;
   name: string | null;
   body: string | null;
@@ -257,7 +257,11 @@ async function fetchGithubSource(src: GithubSource, upstream: Upstream): Promise
     note(src.repo, `could not list releases: ${(e as Error).message}`);
     return [];
   }
+  return selectBuilds(src, releases, upstream);
+}
 
+/** The newest usable builds out of a project's release list. */
+export function selectBuilds(src: GithubSource, releases: GhRelease[], upstream: Upstream): Build[] {
   const usable = releases.filter((r) => !r.draft && r.assets.length > 0 && (!src.tagFilter || src.tagFilter.test(r.tag_name)));
   if (usable.length === 0) {
     note(src.repo, "no releases carry downloadable assets");
@@ -851,7 +855,13 @@ async function main() {
     b.milestone = Number(t.latest.version.split(".")[0]);
     b.releasedAt = t.latest.builtAt;
     b.revision = t.latest.revision;
-    for (const d of b.downloads) d.size ??= t.latest.size;
+    // LAST_CHANGE can name a newer revision than the one the history resolved, so take the link from the
+    // same build as the version.
+    for (const d of b.downloads) {
+      d.url = t.latest.url;
+      d.size = t.latest.size;
+    }
+    b.releaseUrl = `https://storage.googleapis.com/chromium-browser-snapshots/index.html?prefix=${t.bucketPlatform}/${t.latest.revision}/`;
     snapBuilds.push(b);
     snapshots.push(t);
   }

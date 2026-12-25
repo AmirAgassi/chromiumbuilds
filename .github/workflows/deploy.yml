@@ -26,6 +26,7 @@ jobs:
         with:
           bun-version: latest
       - run: bun install --frozen-lockfile
+      - run: bun test
 
       - name: fetch current build data
         env:
@@ -37,6 +38,9 @@ jobs:
           SITE_URL: https://chromiumbuilds.org
           BASE_PATH: ""
         run: bun run build
+
+      - name: compare chrlauncher files with the live ones
+        run: bun run guard
 
       - name: verify output
         run: bun run verify --no-network

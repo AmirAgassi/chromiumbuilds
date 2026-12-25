@@ -6,6 +6,7 @@
     "fetch": "bun run src/fetch.ts",
     "build": "bun run src/build.ts",
     "all": "bun run fetch && bun run build",
+    "guard": "bun run scripts/guard-chrlauncher.ts",
     "verify": "bun run scripts/verify.ts"
   },
   "dependencies": {

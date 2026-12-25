@@ -20,5 +20,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: bun run fetch
       - run: bun run build
+      - name: compare chrlauncher files with the live ones
+        run: bun run guard --strict
       - name: verify including live download urls
+        if: always()
         run: bun run verify
