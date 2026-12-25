@@ -249,7 +249,7 @@ function buildsFromRelease(
 }
 
 async function fetchGithubSource(src: GithubSource, upstream: Upstream): Promise<Build[]> {
-  const count = src.releases ?? 5;
+  const count = src.releases ?? 20;
   let releases: GhRelease[];
   try {
     releases = await gh<GhRelease[]>(`/repos/${src.repo}/releases?per_page=${count}`);
@@ -267,7 +267,16 @@ async function fetchGithubSource(src: GithubSource, upstream: Upstream): Promise
   if (!src.multiTag) {
     // Fall through to an older release when the newest cannot be read. Supermium once titled a release
     // "150.7871.289", which has no valid version, and that alone emptied the source and froze the site.
-    for (const rel of [...usable.filter((r) => !r.prerelease), ...usable.filter((r) => r.prerelease)]) {
+    // Pick by version, not list position: GitHub orders by the tagged commit's date and breaks ties by
+    // name, so Hibbiki's 159.0.8154.59 was listed above the newer 159.0.8154.113.
+    const versionOf = (r: GhRelease) => parseVersion(r.tag_name, r.name) ?? "0";
+    const newestFirst = [...usable].sort(
+      (a, b) =>
+        Number(a.prerelease) - Number(b.prerelease) ||
+        compareVersions(versionOf(b), versionOf(a)) ||
+        Date.parse(b.published_at) - Date.parse(a.published_at),
+    );
+    for (const rel of newestFirst) {
       const builds = buildsFromRelease(src, rel, upstream, null, undefined);
       if (builds.length > 0) return builds;
       note(src.repo, `skipped ${rel.tag_name}: no readable version or no matching downloads`);
