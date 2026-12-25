@@ -1000,21 +1000,26 @@ serves ${esc(chosen.projectName)} for now.${
   await page(
     "/docs/chrlauncher/",
     {
-      title: "chrlauncher after woolyss: repointing the update URL",
+      title: "chrlauncher setup: update URL and build types",
       description:
-        "chrlauncher's default update URL stops working when chromium.woolyss.com shuts down. Here is the one line to change to keep automatic Chromium updates working.",
+        "chrlauncher 2.7 gets its Chromium updates from this site by default. On 2.6 and older, one line in chrlauncher.ini switches it over. Every build type is listed.",
       crumbs: [{ label: "Home", href: "/" }, { label: "Guides", href: "/docs/" }, { label: "chrlauncher" }],
     },
-    `<div class="hero"><h1>Keeping chrlauncher working</h1>
-<p class="lede">chrlauncher checks for Chromium updates against chromium.woolyss.com, which shuts down on
-31 August 2026. When it goes, chrlauncher stops finding updates. One line in its config fixes that.</p></div>
+    `<div class="hero"><h1>Setting up chrlauncher</h1>
+<p class="lede">chrlauncher 2.7 and newer check this site for Chromium updates by default, so there is nothing to
+set up. Version 2.6 and older still ask chromium.woolyss.com and need one line changed.</p></div>
 <div class="prose">
-<h2>The fix</h2>
-<p>Open <code>chrlauncher.ini</code> next to <code>chrlauncher.exe</code> and set:</p>
+<h2>On 2.7 or newer</h2>
+<p>It works as installed. If you kept your old <code>chrlauncher.ini</code> when upgrading, check it for a
+<code>ChromiumUpdateUrl</code> line that still points at woolyss, because that overrides the new default. Delete the
+line, or set it as below.</p>
+
+<h2>On 2.6 or older</h2>
+<p>Either <a href="https://github.com/henrypp/chrlauncher/releases" rel="noopener">update chrlauncher</a>, or open
+<code>chrlauncher.ini</code> next to <code>chrlauncher.exe</code> and set:</p>
 <pre><code>ChromiumUpdateUrl=${esc(abs("/api/chrlauncher/windows-%d-%s.txt"))}</code></pre>
-<p>Make sure the line is not commented out; the default ships with a <code>#</code> in front of it.
-That is the whole change. chrlauncher substitutes your architecture and build type into the URL exactly as it
-did before, so switching <code>ChromiumType</code> keeps working.</p>
+<p>Make sure the line does not start with a <code>#</code>, which would comment it out. chrlauncher fills in your
+architecture and build type exactly as before, so <code>ChromiumType</code> keeps working.</p>
 
 <h2>Why this works on a static site</h2>
 <p>chrlauncher's update URL is a format string: it fills in the architecture and the configured build type,
@@ -1027,8 +1032,8 @@ involved, which is also why it cannot go down the way a single API endpoint can.
 sensible current equivalents:</p>
 <div class="tw"><table><thead><tr><th>ChromiumType</th><th>Architecture</th><th>Now serves</th><th>Version</th></tr></thead>
 <tbody>${rows.join("")}</tbody></table></div>
-<p>Each type has a preferred maintainer. If that maintainer falls two or more major versions behind Chrome
-stable, the type serves the next build on its list until they catch up, because an auto-updater should not keep
+<p>Each type has a preferred maintainer. If that maintainer falls two or more major versions behind the
+release channel it follows, the type serves the next build on its list until they catch up, because an auto-updater should not keep
 installing a browser that no longer gets security fixes. The fallback can differ in features, and the type switches
 back on its own once the preferred maintainer catches up.</p>
 ${fallbacks.length ? `<p>Falling back right now:</p><ul>${fallbacks.join("")}</ul>` : ""}
